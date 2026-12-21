@@ -52,10 +52,13 @@ class CATSIMULATOR_API UCatMusicSynthComponent : public USynthComponent
 	GENERATED_BODY()
 public:
 	UCatMusicSynthComponent(const FObjectInitializer& ObjectInitializer);
-	void SetGroove(ECatGroove Groove, float Volume = 0.8f);
+	/** Switching away from an audible groove (or to None) fades the old one out over FadeOutSeconds first. */
+	void SetGroove(ECatGroove Groove, float Volume = 0.8f, float FadeOutSeconds = 0.5f);
 	ECatGroove GetGroove() const { return Groove; }
 	/** Use for 2D UI music (selection screen). */
 	void MakeNonSpatial();
+	/** Render stereo (call before the component starts; the Calm piece is written for stereo). */
+	void SetStereo();
 
 protected:
 	virtual void BeginPlay() override;

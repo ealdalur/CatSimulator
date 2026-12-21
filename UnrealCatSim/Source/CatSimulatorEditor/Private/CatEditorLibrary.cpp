@@ -385,13 +385,34 @@ UMaterial* UCatEditorLibrary::BuildMasterMaterial(ECatMasterMaterial Kind, const
 	{
 		M->SetShadingModel(MSM_TwoSidedFoliage);
 		M->TwoSided = true;
-		UMaterialExpression* Base = TexturedInputs(M, 0.6f, 0.4f);
-		Connect(Mul(M, Base, ScalarParam(M, TEXT("SubsurfaceScale"), 0.65f, -560, 420), -300, 380), MP_SubsurfaceColor);
-		// Cycles light path (exporter "light_path_transparent"): the blend's curtain is a Transparent BSDF (0.74) for
-		// shadow and diffuse-bounce rays, so sunlight crosses it and it never reflects bounce light into the room;
-		// only camera / glossy rays see the fabric. Path tracer: those ray types are cut out with probability
-		// LightPathTransparent on a 1.5 mm world-space hash (an unbiased stochastic 0.74 filter over many rays).
-		// Main (raster, Lumen, shadow maps) stays opaque; 0 = always opaque.
+		UMaterialExpression* Base = TexturedInputs(M, 0.6f, 0.4f, false);
+		// Camera / glossy rays (Cycles): Mix(TranslucentWeight, Principled, Translucent), both coloured by the print.
+		// TwoSidedFoliage is the same pair of lobes: Lambertian diffuse = BaseColor, Lambertian transmission =
+		// SubsurfaceColor, so the print splits into (1 - w) reflection and w transmission; the Principled's specular
+		// carries the (1 - w) weight too. w comes from the exporter (light_path_transparent.translucent_weight).
+		UMaterialExpression* TW = ScalarParam(M, TEXT("TranslucentWeight"), 0.4f, -1100, 460);
+		UMaterialExpression* RW = Custom(M, TEXT("return 1.0 - T;"), CMOT_Float1, { { TEXT("T"), TW } }, -900, 460);
+		UMaterialExpression* LPT = ScalarParam(M, TEXT("LightPathTransparent"), 0.f, -1100, 780);
+		// Cycles light path (exporter "light_path_transparent"): shadow and diffuse-bounce rays see a pure Transparent
+		// BSDF (0.74): 74% of the light crosses the curtain, the rest is absorbed - the fabric never reflects or
+		// transmits bounce light. Path tracer: those rays are cut out with probability LightPathTransparent on a
+		// 1.5 mm world-space hash (an unbiased stochastic 0.74 filter), and the bounce rays that do hit the
+		// remaining 26% see a black surface (absorbed). Main (raster, Lumen, shadow maps) is the plain fabric;
+		// LightPathTransparent 0 = an ordinary opaque curtain for every ray type.
+		UMaterialExpression* Keep = Custom(M, TEXT("return T > 0.0 ? 0.0 : 1.0;"), CMOT_Float1, { { TEXT("T"), LPT } }, -900, 860);
+		auto LitByCameraRaysOnly = [&](UMaterialExpression* X, int32 Y) -> UMaterialExpression*
+		{
+			UMaterialExpression* Absorbed = Mul(M, X, Keep, -420, Y + 40);
+			UMaterialExpressionPathTracingRayTypeSwitch* S = NewExpr<UMaterialExpressionPathTracingRayTypeSwitch>(M, -260, Y);
+			S->Main.Connect(0, X);
+			S->IndirectSpecular.Connect(0, X);
+			S->IndirectDiffuse.Connect(0, Absorbed);
+			S->IndirectVolume.Connect(0, Absorbed);
+			return S;
+		};
+		Connect(LitByCameraRaysOnly(Mul(M, Base, RW, -560, -120), -160), MP_BaseColor);
+		Connect(LitByCameraRaysOnly(Mul(M, Base, TW, -560, 380), 380), MP_SubsurfaceColor);
+		Connect(LitByCameraRaysOnly(Mul(M, ScalarParam(M, TEXT("Specular"), 0.5f, -900, 280), RW, -560, 280), 280), MP_Specular);
 		M->BlendMode = BLEND_Masked;
 		{
 			UMaterialExpressionWorldPosition* WP = NewExpr<UMaterialExpressionWorldPosition>(M, -1100, 700);
@@ -399,7 +420,7 @@ UMaterial* UCatEditorLibrary::BuildMasterMaterial(ECatMasterMaterial Kind, const
 				TEXT("uint h = (uint)c.x * 73856093u ^ (uint)c.y * 19349663u ^ (uint)c.z * 83492791u;\n")
 				TEXT("h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;\n")
 				TEXT("return (float)(h & 0xFFFFFFu) / 16777216.0 >= T ? 1.0 : 0.0;"), CMOT_Float1,
-				{ { TEXT("P"), WP }, { TEXT("T"), ScalarParam(M, TEXT("LightPathTransparent"), 0.f, -1100, 780) } }, -800, 720);
+				{ { TEXT("P"), WP }, { TEXT("T"), LPT } }, -800, 720);
 			UMaterialExpression* One = Scalar(M, 1.f, -800, 640);
 			UMaterialExpressionPathTracingRayTypeSwitch* R = NewExpr<UMaterialExpressionPathTracingRayTypeSwitch>(M, -500, 700);
 			R->Main.Connect(0, One);

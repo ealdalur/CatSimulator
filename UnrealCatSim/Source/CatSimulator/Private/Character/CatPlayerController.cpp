@@ -5,6 +5,8 @@
 #include "CatSelectionSubsystem.h"
 #include "CatHUDWidget.h"
 #include "CatSelectionWidget.h"
+#include "CatLoadingSubsystem.h"
+#include "CatDemoSubsystem.h"
 #include "EnhancedInputComponent.h"
 #include "EnhancedInputSubsystems.h"
 #include "InputAction.h"
@@ -48,8 +50,6 @@ void ACatPlayerController::BuildInput()
 	IA_Social = MakeAction(TEXT("IA_Social"), 0);
 	IA_Dance = MakeAction(TEXT("IA_Dance"), 0);
 	IA_Legend = MakeAction(TEXT("IA_Legend"), 0);
-	IA_RenderMode = MakeAction(TEXT("IA_RenderMode"), 0);
-	IA_SPP = MakeAction(TEXT("IA_SPP"), 0);
 	IA_Photo = MakeAction(TEXT("IA_Photo"), 0);
 	IA_Pause = MakeAction(TEXT("IA_Pause"), 0);
 	IA_SelPrev = MakeAction(TEXT("IA_SelPrev"), 0);
@@ -61,8 +61,6 @@ void ACatPlayerController::BuildInput()
 	// menu / photo-mode / render toggles must work while the game is paused
 	IA_Pause->bTriggerWhenPaused = true;
 	IA_Photo->bTriggerWhenPaused = true;
-	IA_RenderMode->bTriggerWhenPaused = true;
-	IA_SPP->bTriggerWhenPaused = true;
 
 	// WASD -> 2D (X = right, Y = forward)
 	auto Swizzle = [this]() { UInputModifierSwizzleAxis* S = NewObject<UInputModifierSwizzleAxis>(this); S->Order = EInputAxisSwizzle::YXZ; return S; };
@@ -83,8 +81,6 @@ void ACatPlayerController::BuildInput()
 	IMC_Gameplay->MapKey(IA_Social, EKeys::E);
 	IMC_Gameplay->MapKey(IA_Dance, EKeys::V);
 	IMC_Gameplay->MapKey(IA_Legend, EKeys::F1);
-	IMC_Gameplay->MapKey(IA_RenderMode, EKeys::F5);
-	IMC_Gameplay->MapKey(IA_SPP, EKeys::F6);
 	IMC_Gameplay->MapKey(IA_Photo, EKeys::P);
 	IMC_Gameplay->MapKey(IA_Pause, EKeys::Escape);
 
@@ -98,8 +94,6 @@ void ACatPlayerController::BuildInput()
 	IMC_Selection->MapKey(IA_Sel3, EKeys::Three);
 	IMC_Selection->MapKey(IA_SelConfirm, EKeys::Enter);
 	IMC_Selection->MapKey(IA_SelConfirm, EKeys::SpaceBar);
-	IMC_Selection->MapKey(IA_RenderMode, EKeys::F5);
-	IMC_Selection->MapKey(IA_SPP, EKeys::F6);
 }
 
 void ACatPlayerController::SetupInputComponent()
@@ -122,8 +116,6 @@ void ACatPlayerController::SetupInputComponent()
 	EIC->BindAction(IA_Social, ETriggerEvent::Started, this, &ACatPlayerController::OnSocial);
 	EIC->BindAction(IA_Dance, ETriggerEvent::Started, this, &ACatPlayerController::OnDance);
 	EIC->BindAction(IA_Legend, ETriggerEvent::Started, this, &ACatPlayerController::OnLegend);
-	EIC->BindAction(IA_RenderMode, ETriggerEvent::Started, this, &ACatPlayerController::OnRenderMode);
-	EIC->BindAction(IA_SPP, ETriggerEvent::Started, this, &ACatPlayerController::OnSPP);
 	EIC->BindAction(IA_Photo, ETriggerEvent::Started, this, &ACatPlayerController::OnPhoto);
 	EIC->BindAction(IA_Pause, ETriggerEvent::Started, this, &ACatPlayerController::OnPause);
 	EIC->BindAction(IA_SelPrev, ETriggerEvent::Started, this, &ACatPlayerController::OnSelPrev);
@@ -154,14 +146,25 @@ void ACatPlayerController::BeginPlay()
 		{
 			SelectionWidget->AddToViewport(20);
 		}
-		// let the level finish spawning the cats, then stage the selection screen
+		// let the level finish spawning the cats, then start the attract mode (it hands over to the selection screen
+		// on any key) - or, when it is off, stage the selection screen right away
 		FTimerHandle H;
 		GetWorldTimerManager().SetTimer(H, FTimerDelegate::CreateWeakLambda(this, [this]()
 		{
-			StartSelection(false);
-			if (UCatGraphicsSubsystem* G = UCatGraphicsSubsystem::Get(this))
+			UCatDemoSubsystem* Demo = UCatDemoSubsystem::Get(this);
+			if (!(Demo && Demo->Begin(this)))
 			{
-				G->BeginAutoSelect(4.f, 60.f);
+				StartSelection(false);
+			}
+			UpdateContexts();
+			// the loading screen warms Lumen up behind its overlay (and applies it); without it, apply it here
+			UCatLoadingSubsystem* L = UCatLoadingSubsystem::Get(this);
+			if (!(L && L->BeginWarmup(this)))
+			{
+				if (UCatGraphicsSubsystem* G = UCatGraphicsSubsystem::Get(this))
+				{
+					G->ApplyMode(ECatRenderMode::LumenHWRT);
+				}
 			}
 		}), 0.25f, false);
 	}
@@ -192,8 +195,22 @@ void ACatPlayerController::UpdateContexts()
 	BuildInput();
 	const UCatSelectionSubsystem* S = UCatSelectionSubsystem::Get(this);
 	const bool bSel = S && S->IsActive();
+	const bool bLoading = UCatLoadingSubsystem::IsLoading(this);
+	const bool bDemo = UCatDemoSubsystem::IsDemoActive(this);
 	Sub->RemoveMappingContext(IMC_Gameplay);
 	Sub->RemoveMappingContext(IMC_Selection);
+	bLoadingContext = bLoading;
+	bSelectionContext = bSel;
+	bDemoContext = bDemo;
+	if (HUD)
+	{
+		// the attract mode shows only its own titles (no fps / mode line, toasts or tag timer)
+		HUD->SetVisibility(bDemo ? ESlateVisibility::Collapsed : ESlateVisibility::SelfHitTestInvisible);
+	}
+	if (bLoading || bDemo)
+	{
+		return; // no game input until the loading screen has faded out / while the attract mode plays
+	}
 	if (bSel)
 	{
 		Sub->AddMappingContext(IMC_Selection, 1);
@@ -210,11 +227,17 @@ void ACatPlayerController::PlayerTick(float DeltaTime)
 	Super::PlayerTick(DeltaTime);
 	UCatSelectionSubsystem* S = UCatSelectionSubsystem::Get(this);
 	const bool bSel = S && S->IsActive();
-	if (bSel != bSelectionContext)
+	const bool bLoading = UCatLoadingSubsystem::IsLoading(this);
+	const bool bDemo = UCatDemoSubsystem::IsDemoActive(this);
+	if (bSel != bSelectionContext || bLoading != bLoadingContext || bDemo != bDemoContext)
 	{
 		UpdateContexts();
 	}
-	if (bSel)
+	if (S && !bLoading)
+	{
+		S->UpdateMusic(); // the selection music waits for the loading screen to go away
+	}
+	if (bSel && !bLoading)
 	{
 		S->UpdateHover(this);
 		// LMB confirm while in selection (UI buttons also confirm on click)
@@ -312,16 +335,6 @@ void ACatPlayerController::OnDance()
 void ACatPlayerController::OnLegend()
 {
 	if (HUD) HUD->ToggleLegend();
-}
-
-void ACatPlayerController::OnRenderMode()
-{
-	if (UCatGraphicsSubsystem* G = UCatGraphicsSubsystem::Get(this)) G->ToggleMode();
-}
-
-void ACatPlayerController::OnSPP()
-{
-	if (UCatGraphicsSubsystem* G = UCatGraphicsSubsystem::Get(this)) G->CyclePathTracerSPP();
 }
 
 void ACatPlayerController::OnPhoto()

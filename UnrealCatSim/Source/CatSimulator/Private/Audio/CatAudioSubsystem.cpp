@@ -1,5 +1,25 @@
 #include "CatAudioSubsystem.h"
 #include "Engine/World.h"
+#include "FurTuftBurst.h"
+
+void UCatAudioSubsystem::OnWorldBeginPlay(UWorld& InWorld)
+{
+	Super::OnWorldBeginPlay(InWorld);
+	FActorSpawnParameters P;
+	P.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+	P.ObjectFlags |= RF_Transient;
+	while (Pool.Num() < PoolSize)
+	{
+		ACatAudioEmitter* E = InWorld.SpawnActor<ACatAudioEmitter>(ACatAudioEmitter::StaticClass(), FTransform(FVector(0, 0, -50000.f)), P);
+		if (!E)
+		{
+			break;
+		}
+		E->LastUse = -1.0e9; // never used: first in line
+		Pool.Add(E);
+	}
+	AFurTuftBurst::Prewarm(&InWorld, 4);
+}
 
 UCatAudioSubsystem* UCatAudioSubsystem::Get(const UObject* WorldContext)
 {

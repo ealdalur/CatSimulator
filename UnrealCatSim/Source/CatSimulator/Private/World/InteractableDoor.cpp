@@ -100,6 +100,9 @@ void AInteractableDoor::StartMove(float NewTarget)
 	bMoving = true;
 	SetActorTickEnabled(true);
 	NumToggles++;
+	// Out of the navmesh while it swings, back in once at the final pose: one tile rebuild per move instead of one
+	// per frame of motion (the AI sees the doorway as passable for the half second it moves).
+	Leaf->SetCanEverAffectNavigation(false);
 	if (UCatAudioSubsystem* A = UCatAudioSubsystem::Get(this))
 	{
 		const FVector At = Leaf->Bounds.Origin;
@@ -175,6 +178,20 @@ void AInteractableDoor::Toggle(const FVector& InstigatorLocation)
 	}
 }
 
+void AInteractableDoor::ResetToInitial()
+{
+	const bool bChanged = bMoving || !FMath::IsNearlyEqual(Current, InitialOpen);
+	bMoving = false;
+	Current = Target = Start = InitialOpen;
+	MoveT = 0.f;
+	SetActorTickEnabled(false);
+	if (bChanged)
+	{
+		ApplyPose(Current);
+	}
+	Leaf->SetCanEverAffectNavigation(true);
+}
+
 bool AInteractableDoor::HandlePawSwipe(ACatCharacter* Swiper, const FVector& PawLocation, const FVector& SwipeDirection)
 {
 	Toggle(Swiper ? Swiper->GetActorLocation() : PawLocation - SwipeDirection * 50.f);
@@ -199,6 +216,7 @@ void AInteractableDoor::Tick(float Dt)
 	{
 		bMoving = false;
 		Current = Target;
+		Leaf->SetCanEverAffectNavigation(true);
 		if (FMath::IsNearlyZero(Target) && DoorType != ECatDoorType::Sliding)
 		{
 			if (UCatAudioSubsystem* Au = UCatAudioSubsystem::Get(this))

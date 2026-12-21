@@ -8,11 +8,9 @@
 #include "Components/MeshComponent.h"
 #include "Engine/GameInstance.h"
 #include "Materials/MaterialInstanceDynamic.h"
-#include "Misc/CommandLine.h"
 #include "Misc/PackageName.h"
 #include "UObject/Package.h"
 #include "UObject/UObjectIterator.h"
-#include "Misc/Parse.h"
 #include "ShowFlags.h"
 
 UCatGraphicsSubsystem* UCatGraphicsSubsystem::Get(const UObject* WorldContext)
@@ -25,11 +23,6 @@ UCatGraphicsSubsystem* UCatGraphicsSubsystem::Get(const UObject* WorldContext)
 void UCatGraphicsSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
-	int32 SppArg = 0;
-	if (FParse::Value(FCommandLine::Get(), TEXT("CatSPP="), SppArg))
-	{
-		SPP = FMath::Clamp(SppArg, 1, 4);
-	}
 }
 
 void UCatGraphicsSubsystem::Deinitialize()
@@ -62,14 +55,15 @@ void UCatGraphicsSubsystem::ApplyMode(ECatRenderMode NewMode)
 	Mode = NewMode;
 	if (Mode == ECatRenderMode::PathTracer)
 	{
-		// MODE 1 - continuous real-time low-spp path tracing + NNE neural spatial+temporal denoising
-		SetCVar(TEXT("r.PathTracing.SamplesPerPixel"), bPhotoMode ? 256 : SPP);
+		// Path tracer: photo mode (and the verification's reference captures, which set their own sample count) -
+		// a paused, still frame accumulated to 256 spp and denoised once by NNE on the last sample.
+		SetCVar(TEXT("r.PathTracing.SamplesPerPixel"), 256);
 		SetCVar(TEXT("r.PathTracing.ProgressDisplay"), 0);
 		SetCVar(TEXT("r.PathTracing.Denoiser"), 1);
 		SetCVar(TEXT("r.PathTracing.SpatialDenoiser"), 1);
 		SetCVar(TEXT("r.PathTracing.Denoiser.Name"), FString(TEXT("NNEDenoiser")));
-		SetCVar(TEXT("r.PathTracing.TemporalDenoiser"), bPhotoMode ? 0 : 1);
-		SetCVar(TEXT("r.PathTracing.TemporalDenoiser.Name"), FString(TEXT("NNEDenoiser")));
+		SetCVar(TEXT("r.PathTracing.TemporalDenoiser"), 0);
+		SetCVar(TEXT("r.PathTracing.TemporalDenoiser.mode"), 1);
 		SetCVar(TEXT("r.PathTracing.MaxBounces"), 16); // Cycles scene: max_bounces 16 (diffuse 10)
 		// Clamp is relative to exposure; Cycles clamps indirect at 30 absolute = 36*2^ev pre-exposed
 		// (33 outdoors .. ~1400 deep interiors). 512 keeps sun-bounce GI in rooms without outdoor fireflies.
@@ -77,12 +71,12 @@ void UCatGraphicsSubsystem::ApplyMode(ECatRenderMode NewMode)
 		SetCVar(TEXT("r.PathTracing.ApproximateCaustics"), 1);
 		SetCVar(TEXT("r.PathTracing.MISMode"), 2);
 		SetCVar(TEXT("r.AntiAliasingMethod"), 4);
-		SetCVar(TEXT("r.ScreenPercentage"), bPhotoMode ? 100 : 67);
+		SetCVar(TEXT("r.ScreenPercentage"), 100);
 		SetPathTracingShowFlag(true);
 	}
 	else
 	{
-		// MODE 2 - Lumen HWRT with hit lighting for GI + reflections (5.9: LightingMode 1), MegaLights, RT translucency
+		// Gameplay: Lumen HWRT with hit lighting for GI + reflections (5.9: LightingMode 1), MegaLights, RT translucency
 		SetPathTracingShowFlag(false);
 		SetCVar(TEXT("r.DynamicGlobalIlluminationMethod"), 1);
 		SetCVar(TEXT("r.ReflectionMethod"), 1);
@@ -114,6 +108,16 @@ void UCatGraphicsSubsystem::ApplyMode(ECatRenderMode NewMode)
 		SetCVar(TEXT("r.Lumen.ScreenProbeGather.ShortRangeGI.MaxRayIntensity"), 200.f);
 		SetCVar(TEXT("r.LumenScene.Radiosity.MaxRayIntensity"), 200.f);
 		SetCVar(TEXT("r.Lumen.WorldCache.MaxRayIntensity"), 200.f);
+		// Surface-cache radiosity (the bounce light Lumen's GI rays and every reflection-ray hit read): probes every
+		// 2 texels instead of 4, 8x8 instead of 4x4 rays per probe and 16 instead of 4 accumulated frames. The 16-ray
+		// default probes undersample small bright windows, which shows as ring-shaped sparkles on surfaces seen in
+		// mirrors (Cam_19 cabinet); converged A/B on Cam_19 / Cam_22: dE 6.87 -> 5.49 / 9.24 -> 9.01, mirror dE
+		// 9.62 -> 7.51, +3.4 ms/frame. Costs convergence time: ~25 s after a teleport instead of ~10 s.
+		// The radiosity trace atlas is AtlasSize / ProbeSpacing * HemisphereProbeResolution = 16384 here, the texture
+		// limit - a larger surface-cache atlas with these settings breaks Lumen's scene lighting.
+		SetCVar(TEXT("r.LumenScene.Radiosity.ProbeSpacing"), 2);
+		SetCVar(TEXT("r.LumenScene.Radiosity.HemisphereProbeResolution"), 8);
+		SetCVar(TEXT("r.LumenScene.Radiosity.Temporal.MaxFramesAccumulated"), 16);
 		SetCVar(TEXT("r.MegaLights.Allowed"), 1);
 		SetCVar(TEXT("r.Shadow.Virtual.Enable"), 1);
 		SetCVar(TEXT("r.RayTracing.Shadows"), 1);
@@ -151,7 +155,7 @@ UMaterialInterface* UCatGraphicsSubsystem::FindPathTracerTwin(UMaterialInterface
 void UCatGraphicsSubsystem::SwapPathTracerTwins(bool bPathTracer)
 {
 	UWorld* W = GetGameInstance() ? GetGameInstance()->GetWorld() : nullptr;
-	// restore whatever an earlier Mode 1 swapped (only slots still holding the twin we set)
+	// restore whatever an earlier path-tracer run swapped (only slots still holding the twin we set)
 	for (const FCatTwinSlot& S : TwinSlots)
 	{
 		UMeshComponent* C = S.Comp.Get();
@@ -186,29 +190,6 @@ void UCatGraphicsSubsystem::SwapPathTracerTwins(bool bPathTracer)
 	UE_LOG(LogCatSim, Log, TEXT("Path tracer material twins: %d slots"), TwinSlots.Num());
 }
 
-void UCatGraphicsSubsystem::ToggleMode()
-{
-	if (bPhotoMode)
-	{
-		SetPhotoMode(false);
-	}
-	ApplyMode(Mode == ECatRenderMode::PathTracer ? ECatRenderMode::LumenHWRT : ECatRenderMode::PathTracer);
-}
-
-void UCatGraphicsSubsystem::SetPathTracerSPP(int32 InSPP)
-{
-	SPP = InSPP <= 1 ? 1 : (InSPP <= 2 ? 2 : 4);
-	if (Mode == ECatRenderMode::PathTracer && !bPhotoMode)
-	{
-		SetCVar(TEXT("r.PathTracing.SamplesPerPixel"), SPP);
-	}
-}
-
-void UCatGraphicsSubsystem::CyclePathTracerSPP()
-{
-	SetPathTracerSPP(SPP == 1 ? 2 : (SPP == 2 ? 4 : 1));
-}
-
 void UCatGraphicsSubsystem::SetPhotoMode(bool bEnable)
 {
 	if (bEnable == bPhotoMode)
@@ -240,48 +221,8 @@ FString UCatGraphicsSubsystem::GetModeLabel() const
 		return TEXT("PHOTO MODE - path tracer 256 spp");
 	}
 	return Mode == ECatRenderMode::PathTracer
-		? FString::Printf(TEXT("Mode 1: Path Tracer %d spp + NNE denoise, TSR 67%%"), SPP)
-		: FString(TEXT("Mode 2: Lumen HWRT hit lighting + MegaLights, TSR 75%"));
-}
-
-void UCatGraphicsSubsystem::BeginAutoSelect(float Seconds, float ThresholdFps)
-{
-	FString Forced;
-	if (FParse::Value(FCommandLine::Get(), TEXT("CatRenderMode="), Forced))
-	{
-		ApplyMode(Forced.TrimStartAndEnd() == TEXT("1") ? ECatRenderMode::PathTracer : ECatRenderMode::LumenHWRT);
-		return;
-	}
-	ApplyMode(ECatRenderMode::PathTracer);
-	bAutoSelecting = true;
-	AutoTime = 0.f;
-	AutoDuration = Seconds;
-	AutoThreshold = ThresholdFps;
-	BeginMeasure();
-}
-
-void UCatGraphicsSubsystem::BeginMeasure()
-{
-	Samples.Reset();
-	bMeasuring = true;
-}
-
-float UCatGraphicsSubsystem::EndMeasure(float* OutP95Ms)
-{
-	bMeasuring = false;
-	if (Samples.Num() == 0)
-	{
-		return 0.f;
-	}
-	double Sum = 0.0;
-	for (float S : Samples) Sum += S;
-	TArray<float> Sorted = Samples;
-	Sorted.Sort();
-	if (OutP95Ms)
-	{
-		*OutP95Ms = Sorted[FMath::Clamp((int32)(Sorted.Num() * 0.95f), 0, Sorted.Num() - 1)] * 1000.f;
-	}
-	return (float)(Samples.Num() / Sum);
+		? FString(TEXT("Path tracer 256 spp + NNE denoise"))
+		: FString(TEXT("Lumen HWRT hit lighting + MegaLights, TSR 75%"));
 }
 
 void UCatGraphicsSubsystem::Tick(float DeltaTime)
@@ -290,28 +231,9 @@ void UCatGraphicsSubsystem::Tick(float DeltaTime)
 	if (Real > 0.f)
 	{
 		SmoothedFps = FMath::Lerp(SmoothedFps <= 0.f ? 1.f / Real : SmoothedFps, 1.f / Real, 0.05f);
-		if (bMeasuring && Real < 1.f)
-		{
-			Samples.Add(Real);
-		}
 	}
 	if (Mode == ECatRenderMode::PathTracer && GetGameInstance() && TwinWorld.Get() != GetGameInstance()->GetWorld())
 	{
-		SwapPathTracerTwins(true);  // Mode 1 was applied before this world's components existed (startup / level change)
-	}
-	if (bAutoSelecting)
-	{
-		AutoTime += Real;
-		if (AutoTime >= AutoDuration)
-		{
-			bAutoSelecting = false;
-			// ignore the first second (shader warm-up / denoiser history)
-			const int32 Skip = FMath::Min(Samples.Num() / 4, 60);
-			Samples.RemoveAt(0, Skip);
-			AutoFps = EndMeasure();
-			const ECatRenderMode Pick = AutoFps >= AutoThreshold ? ECatRenderMode::PathTracer : ECatRenderMode::LumenHWRT;
-			UE_LOG(LogCatSim, Log, TEXT("Render auto-select: Mode 1 measured %.1f fps -> %s"), AutoFps, Pick == ECatRenderMode::PathTracer ? TEXT("Mode 1") : TEXT("Mode 2"));
-			ApplyMode(Pick);
-		}
+		SwapPathTracerTwins(true);  // the path tracer was applied before this world's components existed (startup / level change)
 	}
 }

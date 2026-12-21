@@ -102,6 +102,17 @@ void ARoborockVacuum::StartCleaning()
 	}
 }
 
+void ARoborockVacuum::ResetToDock()
+{
+	State = ERoborockState::Docked;
+	RunTime = 0.f;
+	TurnRemaining = 0.f;
+	WanderPhase = 0.f;
+	Rider.Reset();
+	Motor->SetHum(0.f, 1.f);
+	SetActorLocationAndRotation(DockLocation, DockRotation, false, nullptr, ETeleportType::TeleportPhysics);
+}
+
 void ARoborockVacuum::ReturnToDock()
 {
 	State = ERoborockState::Returning;

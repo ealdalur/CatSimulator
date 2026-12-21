@@ -49,6 +49,12 @@ public:
 	/** Verification: freeze autonomous activities (fights and dance-joins still react). */
 	bool bHoldForScript = false;
 
+	/** Attract / demo mode: keep activities within Radius of Center so the cat stays in the current shot
+	 *  (wander, rest, stretch, nearby perches and cats only). Radius 0 = free roaming. */
+	void SetLeash(const FVector& Center, float Radius);
+	/** The cat was just moved (demo shot change): drop the current activity and pick a new one shortly. */
+	void OnTeleported();
+
 	int32 NumLinkJumps = 0;
 	int32 NumPerchesReached = 0;
 	int32 NumActivities = 0;
@@ -65,6 +71,8 @@ private:
 	void SetState(ECatAIState S, float Duration = 0.f);
 	void ChooseActivity();
 	bool StartWander(float Radius);
+	bool IsLeashed() const { return LeashRadius > 0.f; }
+	bool InLeash(const FVector& P, float Slack = 1.f) const { return !IsLeashed() || FVector::Dist2D(P, LeashCenter) <= LeashRadius * Slack; }
 	bool StartPerchTrip();
 	bool StartSocial();
 	bool StartSwatProp();
@@ -95,4 +103,6 @@ private:
 	float CircleAngle = 0.f;
 	float RepathTimer = 0.f;
 	FDelegateHandle DanceHandle, FightHandle, NoiseHandle;
+	FVector LeashCenter = FVector::ZeroVector;
+	float LeashRadius = 0.f;
 };

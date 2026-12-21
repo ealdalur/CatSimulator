@@ -49,6 +49,8 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Door") void Open(const FVector& AwayFrom);
 	UFUNCTION(BlueprintCallable, Category = "Door") void Close();
 	UFUNCTION(BlueprintCallable, Category = "Door") void Toggle(const FVector& InstigatorLocation);
+	/** Snap back to the placed pose (InitialOpen), silently. */
+	UFUNCTION(BlueprintCallable, Category = "Door") void ResetToInitial();
 	UFUNCTION(BlueprintPure, Category = "Door") bool IsOpen() const { return FMath::Abs(Target) > 0.01f; }
 	UFUNCTION(BlueprintPure, Category = "Door") bool IsMoving() const { return bMoving; }
 	/** Signed open amount: degrees (hinged/overhead) or 0..1 (sliding). */

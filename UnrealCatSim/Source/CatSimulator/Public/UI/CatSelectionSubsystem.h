@@ -60,6 +60,8 @@ public:
 	/** Stage the cats and take the player's view (startup and "Switch Cat"). */
 	void BeginSelection(APlayerController* PC, bool bBlendCamera);
 	void EndSelection();
+	/** Starts the selection music once the screen is really visible (the loading overlay has gone). */
+	void UpdateMusic();
 	bool IsActive() const { return bActive; }
 
 	void SetFocus(int32 Index);
@@ -86,6 +88,7 @@ private:
 	TWeakObjectPtr<ACatSelectionStage> Stage;
 	int32 Focus = 1;
 	bool bActive = false;
+	bool bMusicPending = false;
 	FVector2D LastMouse = FVector2D(-1, -1);
 	ECatId LastChosen = ECatId::None;
 	double BeginTime = 0.0;

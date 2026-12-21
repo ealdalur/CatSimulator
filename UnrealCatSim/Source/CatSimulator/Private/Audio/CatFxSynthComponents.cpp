@@ -230,30 +230,383 @@ private:
 };
 
 // =============================================================================================
+// Calm: generative ambient piece for the attract / demo mode (stereo).
+// Felt piano (additive partials with inharmonic stretch and two-stage decay), a warm low-passed pad that crossfades
+// between chords, and a Freeverb-style stereo reverb. Slow 8-chord cycle in C major / F lydian colours; the left hand
+// plays the bass and an occasional broken chord, the right hand sparse arpeggio notes and, now and then, a short
+// pentatonic phrase that lands on a chord tone - lots of space between notes. Seeded randomness: it never repeats.
+// =============================================================================================
+namespace CatCalm
+{
+	struct FOsc // rotating phasor: one sine per sample for a multiply-add
+	{
+		float Re = 1.f, Im = 0.f, C = 1.f, S = 0.f;
+		void Set(float Freq, float Fs, float Phase)
+		{
+			const float W = TwoPi * Freq / Fs;
+			C = FMath::Cos(W); S = FMath::Sin(W);
+			Re = FMath::Cos(Phase); Im = FMath::Sin(Phase);
+		}
+		FORCEINLINE float Next()
+		{
+			const float R = Re * C - Im * S;
+			Im = Re * S + Im * C;
+			Re = R;
+			return Im;
+		}
+		FORCEINLINE void Renorm() { const float G = 1.5f - 0.5f * (Re * Re + Im * Im); Re *= G; Im *= G; }
+	};
+
+	struct FPianoVoice
+	{
+		static constexpr int32 NP = 7;
+		FOsc P[NP];
+		float AmpFast[NP], AmpSlow[NP], MulFast[NP], MulSlow[NP];
+		int32 NumP = 0;
+		float Attack = 0.f, AttackInc = 0.f;
+		float Thump = 0.f, ThumpMul = 0.f;
+		float PanL = 0.7f, PanR = 0.7f;
+		bool bActive = false;
+		int32 Counter = 0;
+		float Level() const { float L = 0.f; for (int32 K = 0; K < NumP; ++K) L += AmpFast[K] + AmpSlow[K]; return L; }
+
+		void Start(float Midi, float Vel, float Fs, FRng& R)
+		{
+			const float F0 = MidiToHz(Midi);
+			const float B = 0.00032f; // string stiffness: partials run slightly sharp
+			// long low notes, shorter highs (seconds to -60 dB for the fundamental)
+			const float T60 = FMath::Clamp(10.f * FMath::Sqrt(220.f / F0), 2.2f, 13.f);
+			NumP = 0;
+			for (int32 K = 1; K <= NP; ++K)
+			{
+				const float Fk = F0 * K * FMath::Sqrt(1.f + B * K * K);
+				if (Fk > 0.42f * Fs) break;
+				// soft felt hammer: steep spectral roll-off, a little brighter when played harder
+				const float A = FMath::Pow((float)K, -(2.1f - 0.9f * Vel)) * (K == 2 ? 0.8f : 1.f);
+				const float Tk = T60 / (1.f + 0.75f * (K - 1));
+				const int32 I = NumP++;
+				P[I].Set(Fk * (1.f + 0.0006f * R.Bi()), Fs, R.Uni() * TwoPi);
+				AmpFast[I] = A * Vel * 0.55f; // the prompt sound that dies quickly ...
+				AmpSlow[I] = A * Vel * 0.45f; // ... and the singing after-sound
+				MulFast[I] = FMath::Exp(-6.9f / (FMath::Min(Tk, 1.1f) * 0.35f * Fs));
+				MulSlow[I] = FMath::Exp(-6.9f / (Tk * Fs));
+			}
+			Attack = 0.f;
+			AttackInc = 1.f / (0.006f * Fs);
+			Thump = 0.05f * Vel;
+			ThumpMul = FMath::Exp(-1.f / (0.012f * Fs));
+			const float Pan = FMath::Clamp((Midi - 62.f) / 44.f, -0.45f, 0.45f); // low notes left, highs right
+			PanL = FMath::Cos((Pan + 1.f) * 0.25f * PI);
+			PanR = FMath::Sin((Pan + 1.f) * 0.25f * PI);
+			bActive = NumP > 0;
+			Counter = 0;
+		}
+
+		FORCEINLINE float Tick(FRng& R, FOnePole& ThumpLP)
+		{
+			float Y = 0.f;
+			for (int32 K = 0; K < NumP; ++K)
+			{
+				Y += P[K].Next() * (AmpFast[K] + AmpSlow[K]);
+				AmpFast[K] *= MulFast[K];
+				AmpSlow[K] *= MulSlow[K];
+			}
+			if (Attack < 1.f) { Attack = FMath::Min(1.f, Attack + AttackInc); Y *= Attack; }
+			if (Thump > 1e-5f) { Y += ThumpLP.LP(R.Bi()) * Thump; Thump *= ThumpMul; }
+			if (++Counter >= 256)
+			{
+				Counter = 0;
+				for (int32 K = 0; K < NumP; ++K) P[K].Renorm();
+				if (Level() < 2e-5f) bActive = false;
+			}
+			return Y;
+		}
+	};
+
+	struct FPadVoice
+	{
+		FSaw A, B;
+		float Freq = 220.f, Env = 0.f, Target = 0.f, Rate = 0.f, Detune = 1.f;
+		bool bActive = false;
+	};
+
+	template<int32 N> struct FDelay
+	{
+		float Buf[N];
+		int32 Len = N, Idx = 0;
+		FDelay() { FMemory::Memzero(Buf, sizeof(Buf)); }
+		void SetLen(int32 L) { Len = FMath::Clamp(L, 1, N); Idx = 0; }
+	};
+
+	struct FComb : FDelay<2048>
+	{
+		float Store = 0.f;
+		FORCEINLINE float Tick(float X, float Feedback, float Damp)
+		{
+			const float Out = Buf[Idx];
+			Store = Out * (1.f - Damp) + Store * Damp;
+			Buf[Idx] = X + Store * Feedback;
+			if (++Idx >= Len) Idx = 0;
+			return Out;
+		}
+	};
+
+	struct FAllpass : FDelay<1024>
+	{
+		FORCEINLINE float Tick(float X)
+		{
+			const float B = Buf[Idx];
+			Buf[Idx] = X + B * 0.5f;
+			if (++Idx >= Len) Idx = 0;
+			return B - X;
+		}
+	};
+
+	/** Freeverb (Jezar's public-domain design): 8 parallel damped combs + 4 series allpasses per side. */
+	struct FReverb
+	{
+		FComb CL[8], CR[8];
+		FAllpass AL[4], AR[4];
+		float Feedback = 0.9f, Damp = 0.25f;
+		void Init(float Fs)
+		{
+			static const int32 Comb[8] = { 1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617 };
+			static const int32 Ap[4] = { 556, 441, 341, 225 };
+			const float S = Fs / 44100.f;
+			for (int32 I = 0; I < 8; ++I) { CL[I].SetLen((int32)(Comb[I] * S)); CR[I].SetLen((int32)((Comb[I] + 23) * S)); }
+			for (int32 I = 0; I < 4; ++I) { AL[I].SetLen((int32)(Ap[I] * S)); AR[I].SetLen((int32)((Ap[I] + 23) * S)); }
+		}
+		FORCEINLINE void Tick(float In, float& OutL, float& OutR)
+		{
+			const float X = In * 0.015f;
+			float L = 0.f, R = 0.f;
+			for (int32 I = 0; I < 8; ++I) { L += CL[I].Tick(X, Feedback, Damp); R += CR[I].Tick(X, Feedback, Damp); }
+			for (int32 I = 0; I < 4; ++I) { L = AL[I].Tick(L); R = AR[I].Tick(R); }
+			OutL = L; OutR = R;
+		}
+	};
+
+	struct FChordDef { int32 Bass; int32 Notes[4]; };
+	// Fmaj9, Cmaj7/E, Dm9, Am7(11), Fmaj7, Em7, Dm7, Gsus2
+	static const FChordDef Progression[8] = {
+		{ 41, { 57, 60, 64, 67 } }, { 40, { 55, 59, 60, 64 } }, { 38, { 53, 57, 60, 64 } }, { 45, { 55, 60, 62, 64 } },
+		{ 41, { 57, 60, 64, 69 } }, { 40, { 55, 59, 62, 67 } }, { 38, { 53, 57, 60, 65 } }, { 43, { 55, 57, 62, 67 } },
+	};
+	static const int32 Pentatonic[] = { 67, 69, 72, 74, 76, 79, 81, 84, 86 }; // G4 .. D6 (C major pentatonic)
+
+	class FEngine
+	{
+	public:
+		explicit FEngine(float InFs) : Fs(InFs), Rng(0x5EEDu ^ (uint32)FPlatformTime::Cycles())
+		{
+			Reverb.Init(Fs);
+			PadLP.Set(720.f, 0.6f, Fs);
+			PianoLPL.Set(3800.f, 0.6f, Fs);
+			PianoLPR.Set(3800.f, 0.6f, Fs);
+			ThumpLP.Set(900.f, Fs);
+			StepDur = 60.f / 66.f / 2.f; // eighth notes at 66 BPM
+		}
+
+		void Reset() { Step = -1; StepTime = 1e9f; ChordIdx = -1; }
+
+		FORCEINLINE void Render(float& OutL, float& OutR)
+		{
+			const float Dt = 1.f / Fs;
+			StepTime += Dt;
+			if (StepTime >= StepDur)
+			{
+				StepTime -= StepDur;
+				if (StepTime > StepDur) StepTime = 0.f;
+				Step = (Step + 1) % 16;
+				OnStep();
+			}
+			// scheduled (humanised) notes
+			for (int32 I = 0; I < NumPending; )
+			{
+				if (--Pending[I].Delay <= 0)
+				{
+					NoteOn(Pending[I].Midi, Pending[I].Vel);
+					Pending[I] = Pending[--NumPending];
+				}
+				else
+				{
+					++I;
+				}
+			}
+			float PL = 0.f, PR = 0.f;
+			for (FPianoVoice& V : Voices)
+			{
+				if (!V.bActive) continue;
+				const float Y = V.Tick(Rng, ThumpLP);
+				PL += Y * V.PanL; PR += Y * V.PanR;
+			}
+			// tame the felt piano's top end and narrow the image a little (pitch panning only, no hard sides)
+			PL = PianoLPL.LP(PL); PR = PianoLPR.LP(PR);
+			const float Mid = 0.5f * (PL + PR), Side = 0.5f * (PL - PR) * 0.8f;
+			PL = Mid + Side; PR = Mid - Side;
+			float Pad = 0.f;
+			for (FPadVoice& P : Pads)
+			{
+				if (!P.bActive) continue;
+				P.Env += (P.Target - P.Env) * P.Rate;
+				if (P.Target <= 0.f && P.Env < 1e-4f) { P.bActive = false; continue; }
+				Pad += (P.A.Next(P.Freq, Fs) + P.B.Next(P.Freq * P.Detune, Fs)) * P.Env;
+			}
+			LfoPhase += 0.07f * Dt; if (LfoPhase > 1.f) LfoPhase -= 1.f;
+			if (++PadCounter >= 64) { PadCounter = 0; PadLP.Set(640.f + 160.f * FMath::Sin(TwoPi * LfoPhase), 0.6f, Fs); }
+			Pad = PadLP.LP(Pad) * 0.022f;
+			float WL, WR;
+			Reverb.Tick(0.5f * (PL + PR) + Pad * 1.6f, WL, WR);
+			OutL = (PL * 0.62f + Pad + WL * 0.9f) * 2.8f;
+			OutR = (PR * 0.62f + Pad + WR * 0.9f) * 2.8f;
+		}
+
+	private:
+		struct FPending { float Midi; float Vel; int32 Delay; };
+
+		void Schedule(float Midi, float Vel, float DelaySeconds = 0.f)
+		{
+			if (NumPending >= 24) return;
+			// humanise: a few ms of looseness and +-8% velocity
+			const float Jit = DelaySeconds + Rng.Uni() * 0.018f;
+			Pending[NumPending++] = { Midi, FMath::Clamp(Vel * (1.f + 0.08f * Rng.Bi()), 0.05f, 1.f), FMath::Max(1, (int32)(Jit * Fs)) };
+		}
+
+		void NoteOn(float Midi, float Vel)
+		{
+			FPianoVoice* Best = nullptr;
+			float BestLevel = 1e9f;
+			for (FPianoVoice& V : Voices)
+			{
+				if (!V.bActive) { Best = &V; break; }
+				const float L = V.Level();
+				if (L < BestLevel) { BestLevel = L; Best = &V; }
+			}
+			Best->Start(Midi, Vel, Fs, Rng);
+		}
+
+		void SetPad(const FChordDef& Ch)
+		{
+			for (FPadVoice& P : Pads) { if (P.bActive) { P.Target = 0.f; P.Rate = 1.f / (2.8f * Fs); } }
+			int32 Added = 0;
+			for (FPadVoice& P : Pads)
+			{
+				if (P.bActive || Added >= 4) continue;
+				const int32 Note = Added == 0 ? Ch.Bass + 12 : Ch.Notes[Added]; // root an octave up + three chord tones
+				P.Freq = MidiToHz((float)Note);
+				P.Detune = 1.f + (0.0035f + 0.002f * Rng.Uni()) * (Added % 2 ? 1.f : -1.f);
+				P.Env = 0.f; P.Target = Added == 0 ? 0.8f : 0.6f; P.Rate = 1.f / (2.2f * Fs);
+				P.bActive = true;
+				++Added;
+			}
+		}
+
+		void OnStep()
+		{
+			if (Step == 0)
+			{
+				ChordIdx = (ChordIdx + 1) % 8;
+				const FChordDef& Ch = Progression[ChordIdx];
+				SetPad(Ch);
+				bBreath = Rng.Uni() < 0.14f;             // now and then only bass and pad: room to breathe
+				LhPattern = (int32)(Rng.Uni() * 3.f);
+				PhraseStart = Rng.Uni() < 0.55f ? 4 + 2 * (int32)(Rng.Uni() * 3.f) : -1;
+				PhraseLeft = 0;
+				Schedule((float)Ch.Bass, 0.42f);
+				if (Rng.Uni() < 0.5f) Schedule((float)Ch.Bass + 12.f, 0.22f, 0.02f); // soft octave
+			}
+			const FChordDef& Ch = Progression[FMath::Max(0, ChordIdx)];
+			// left hand: a slow broken chord in the middle register
+			if (!bBreath)
+			{
+				if (LhPattern == 0 && (Step == 4 || Step == 8)) Schedule((float)Ch.Notes[Step == 4 ? 0 : 2], 0.26f);
+				if (LhPattern == 1 && Step == 6) { Schedule((float)Ch.Notes[0], 0.24f); Schedule((float)Ch.Notes[1], 0.2f, 0.09f); }
+				if (LhPattern == 2 && Step == 10) Schedule((float)Ch.Notes[1], 0.22f);
+			}
+			// right hand: sparse chord-tone sparkles an octave up
+			if (!bBreath && PhraseLeft == 0 && Step % 2 == 1 && Rng.Uni() < 0.22f)
+			{
+				const int32 N = Ch.Notes[(int32)(Rng.Uni() * 4.f) % 4] + 12;
+				if (N != LastHigh) { Schedule((float)N, 0.2f + 0.12f * Rng.Uni()); LastHigh = N; }
+			}
+			// melody: a 3-6 note pentatonic phrase walking by steps, landing on a chord tone
+			if (!bBreath && Step == PhraseStart)
+			{
+				PhraseLeft = 3 + (int32)(Rng.Uni() * 4.f);
+				Deg = 2 + (int32)(Rng.Uni() * 5.f);
+				NextPhraseStep = Step;
+			}
+			if (PhraseLeft > 0 && Step == NextPhraseStep)
+			{
+				int32 Note = Pentatonic[Deg];
+				if (PhraseLeft == 1)
+				{
+					// resolve to the nearest chord tone (an octave up)
+					int32 Best = Note, BestD = 99;
+					for (int32 K = 0; K < 4; ++K) { const int32 T = Ch.Notes[K] + 12; const int32 D = FMath::Abs(T - Note); if (D < BestD) { BestD = D; Best = T; } }
+					Note = Best;
+				}
+				Schedule((float)Note, 0.3f + 0.16f * Rng.Uni());
+				LastHigh = Note;
+				--PhraseLeft;
+				const int32 Move = (Rng.Uni() < 0.5f ? -1 : 1) * (Rng.Uni() < 0.75f ? 1 : 2);
+				Deg = FMath::Clamp(Deg + Move, 0, (int32)UE_ARRAY_COUNT(Pentatonic) - 1);
+				NextPhraseStep = FMath::Min(15, Step + 1 + (int32)(Rng.Uni() * 3.f)); // 1-3 eighths apart
+				if (NextPhraseStep == Step) PhraseLeft = 0;
+			}
+		}
+
+		float Fs;
+		FRng Rng;
+		FPianoVoice Voices[18];
+		FPadVoice Pads[8];
+		FPending Pending[24];
+		int32 NumPending = 0;
+		FReverb Reverb;
+		FSVF PadLP, PianoLPL, PianoLPR;
+		FOnePole ThumpLP;
+		float StepDur = 0.45f, StepTime = 1e9f, LfoPhase = 0.f;
+		int32 Step = -1, ChordIdx = -1, LhPattern = 0, PhraseStart = -1, PhraseLeft = 0, NextPhraseStep = 0, Deg = 4, LastHigh = 0, PadCounter = 0;
+		bool bBreath = false;
+	};
+}
+
+// =============================================================================================
 // Music generator: 16-step sequencer with four grooves
 // =============================================================================================
 class FCatMusicGenerator : public ISoundGenerator
 {
 public:
-	explicit FCatMusicGenerator(float InFs) : Fs(InFs > 0.f ? InFs : 48000.f), Rng(0xC47u)
+	FCatMusicGenerator(float InFs, int32 InChannels)
+		: Fs(InFs > 0.f ? InFs : 48000.f), Channels(FMath::Clamp(InChannels, 1, 2)), Rng(0xC47u)
 	{
 		BassLP.Set(600.f, 1.2f, Fs);
 		ChordLP.Set(1800.f, 0.9f, Fs);
 		HatHP.Set(7500.f, 0.8f, Fs);
 		SnareBP.Set(1800.f, 0.9f, Fs);
+		Calm = MakeUnique<CatCalm::FEngine>(Fs); // allocated here, never on the audio render path
 	}
 	void Post(TFunction<void()>&& C) { SynthCommand(MoveTemp(C)); }
 
-	void SetGroove(ECatGroove G, float V)
+	/** Switching away from an audible groove (including to None) fades it out linearly over FadeOutSeconds first,
+	 *  so nothing is ever cut mid-note; the new groove then fades in. */
+	void SetGroove(ECatGroove G, float V, float FadeOutSeconds)
 	{
-		if (G != Groove)
+		PendingGroove = G;
+		PendingVolume = G == ECatGroove::None ? 0.f : V;
+		if (G == Groove)
 		{
-			Groove = G;
-			Step = -1;
-			StepTime = 1e9f;
-			Bar = 0;
+			bSwitching = false;
+			TargetVolume = PendingVolume;
+			return;
 		}
-		TargetVolume = G == ECatGroove::None ? 0.f : V;
+		if (Groove == ECatGroove::None || Volume < 0.001f)
+		{
+			ApplyPending();
+			return;
+		}
+		bSwitching = true;
+		FadeStep = Volume / (FMath::Max(0.05f, FadeOutSeconds) * Fs);
 	}
 
 	virtual int32 GetDesiredNumSamplesToRenderPerCallback() const override { return 1024; }
@@ -261,30 +614,71 @@ public:
 	virtual int32 OnGenerateAudio(float* Out, int32 N) override
 	{
 		const float Dt = 1.f / Fs;
-		const float Bpm = Groove == ECatGroove::Chiptune ? 140.f : Groove == ECatGroove::Breakbeat ? 128.f : Groove == ECatGroove::Studio ? 96.f : 108.f;
-		const float StepDur = 60.f / Bpm / 4.f;
-		for (int32 I = 0; I < N; ++I)
+		const int32 Frames = N / Channels;
+		for (int32 I = 0; I < Frames; ++I)
 		{
-			Volume += (TargetVolume - Volume) * FMath::Min(1.f, Dt * 2.f);
-			if (Volume < 0.001f && TargetVolume == 0.f)
-			{
-				Out[I] = 0.f;
-				continue;
-			}
-			StepTime += Dt;
-			if (StepTime >= StepDur)
-			{
-				StepTime = 0.f;
-				Step = (Step + 1) % 16;
-				if (Step == 0) Bar = (Bar + 1) % 4;
-				OnStep();
-			}
-			Out[I] = SoftClip(RenderSample(Dt) * Volume);
+			float L = 0.f, R = 0.f;
+			RenderFrame(Dt, L, R);
+			if (Channels == 2) { Out[2 * I] = L; Out[2 * I + 1] = R; }
+			else { Out[I] = 0.5f * (L + R); }
 		}
+		for (int32 I = Frames * Channels; I < N; ++I) Out[I] = 0.f;
 		return N;
 	}
 
 private:
+	void ApplyPending()
+	{
+		bSwitching = false;
+		if (PendingGroove != Groove)
+		{
+			Groove = PendingGroove;
+			Step = -1;
+			StepTime = 1e9f;
+			Bar = 0;
+			if (Groove == ECatGroove::Calm) Calm->Reset();
+		}
+		TargetVolume = PendingVolume;
+	}
+
+	FORCEINLINE void RenderFrame(float Dt, float& L, float& R)
+	{
+		if (bSwitching)
+		{
+			Volume -= FadeStep;
+			if (Volume <= 0.f) { Volume = 0.f; ApplyPending(); }
+		}
+		else
+		{
+			// the calm piece swells in slowly; the grooves come in quicker
+			const float Rate = Groove == ECatGroove::Calm ? 0.45f : 2.f;
+			Volume += (TargetVolume - Volume) * FMath::Min(1.f, Dt * Rate);
+		}
+		if (Groove == ECatGroove::None || (Volume < 0.0005f && TargetVolume == 0.f))
+		{
+			return;
+		}
+		if (Groove == ECatGroove::Calm)
+		{
+			float CL, CR;
+			Calm->Render(CL, CR);
+			L = SoftClip(CL * Volume);
+			R = SoftClip(CR * Volume);
+			return;
+		}
+		const float Bpm = Groove == ECatGroove::Chiptune ? 140.f : Groove == ECatGroove::Breakbeat ? 128.f : Groove == ECatGroove::Studio ? 96.f : 108.f;
+		const float StepDur = 60.f / Bpm / 4.f;
+		StepTime += Dt;
+		if (StepTime >= StepDur)
+		{
+			StepTime = 0.f;
+			Step = (Step + 1) % 16;
+			if (Step == 0) Bar = (Bar + 1) % 4;
+			OnStep();
+		}
+		L = R = SoftClip(RenderSample(Dt) * Volume);
+	}
+
 	// --- voices ---
 	float KickT = 10.f, SnareT = 10.f, HatT = 10.f, BassT = 10.f, ChordT = 10.f, LeadT = 10.f;
 	float KickPhase = 0.f, BassNote = 40.f, LeadNote = 76.f;
@@ -428,11 +822,14 @@ private:
 	}
 
 	float Fs;
+	int32 Channels = 1;
 	FRng Rng;
-	ECatGroove Groove = ECatGroove::None;
+	TUniquePtr<CatCalm::FEngine> Calm;
+	ECatGroove Groove = ECatGroove::None, PendingGroove = ECatGroove::None;
 	int32 Step = -1, Bar = 0;
 	float StepTime = 1e9f;
-	float Volume = 0.f, TargetVolume = 0.f;
+	float Volume = 0.f, TargetVolume = 0.f, PendingVolume = 0.f, FadeStep = 0.f;
+	bool bSwitching = false;
 };
 
 // =============================================================================================
@@ -520,8 +917,8 @@ void UCatMusicSynthComponent::BeginPlay()
 
 ISoundGeneratorPtr UCatMusicSynthComponent::CreateSoundGenerator(const FSoundGeneratorInitParams& P)
 {
-	TSharedPtr<FCatMusicGenerator, ESPMode::ThreadSafe> G = MakeShared<FCatMusicGenerator, ESPMode::ThreadSafe>(P.SampleRate);
-	G->SetGroove(Groove, Volume);
+	TSharedPtr<FCatMusicGenerator, ESPMode::ThreadSafe> G = MakeShared<FCatMusicGenerator, ESPMode::ThreadSafe>(P.SampleRate, P.NumChannels);
+	G->SetGroove(Groove, Volume, 0.5f);
 	FScopeLock L(&GenLock);
 	Gen = G;
 	return G;
@@ -533,14 +930,19 @@ TSharedPtr<FCatMusicGenerator, ESPMode::ThreadSafe> UCatMusicSynthComponent::Get
 	return Gen.Pin();
 }
 
-void UCatMusicSynthComponent::SetGroove(ECatGroove InGroove, float InVolume)
+void UCatMusicSynthComponent::SetStereo()
+{
+	NumChannels = 2;
+}
+
+void UCatMusicSynthComponent::SetGroove(ECatGroove InGroove, float InVolume, float FadeOutSeconds)
 {
 	Groove = InGroove;
 	Volume = InVolume;
 	if (auto G = GetGen())
 	{
 		TWeakPtr<FCatMusicGenerator, ESPMode::ThreadSafe> W = G;
-		G->Post([W, InGroove, InVolume]() { if (auto P = W.Pin()) P->SetGroove(InGroove, InVolume); });
+		G->Post([W, InGroove, InVolume, FadeOutSeconds]() { if (auto P = W.Pin()) P->SetGroove(InGroove, InVolume, FadeOutSeconds); });
 	}
 }
 

@@ -121,6 +121,11 @@ void ASwattableProp::ResetToRest()
 	bKnockedOff = false;
 }
 
+bool ASwattableProp::IsAwayFromRest() const
+{
+	return Mesh->IsAnyRigidBodyAwake() || !GetActorTransform().Equals(RestTransform, 0.05f);
+}
+
 bool ASwattableProp::HandlePawSwipe(ACatCharacter* Swiper, const FVector& PawLocation, const FVector& SwipeDirection)
 {
 	if (!Mesh->IsSimulatingPhysics())

@@ -50,8 +50,6 @@ private:
 	void OnSocial();
 	void OnDance();
 	void OnLegend();
-	void OnRenderMode();
-	void OnSPP();
 	void OnPhoto();
 	void OnPause();
 	void OnSelPrev();
@@ -72,8 +70,6 @@ private:
 	UPROPERTY(Transient) TObjectPtr<UInputAction> IA_Social;
 	UPROPERTY(Transient) TObjectPtr<UInputAction> IA_Dance;
 	UPROPERTY(Transient) TObjectPtr<UInputAction> IA_Legend;
-	UPROPERTY(Transient) TObjectPtr<UInputAction> IA_RenderMode;
-	UPROPERTY(Transient) TObjectPtr<UInputAction> IA_SPP;
 	UPROPERTY(Transient) TObjectPtr<UInputAction> IA_Photo;
 	UPROPERTY(Transient) TObjectPtr<UInputAction> IA_Pause;
 	UPROPERTY(Transient) TObjectPtr<UInputAction> IA_SelPrev;
@@ -87,6 +83,8 @@ private:
 	UPROPERTY(Transient) TObjectPtr<UCatSelectionWidget> SelectionWidget;
 
 	bool bSelectionContext = false;
+	bool bLoadingContext = false;
+	bool bDemoContext = false;
 	bool bPaused = false;
 	FVector2D PendingMove = FVector2D::ZeroVector;
 };

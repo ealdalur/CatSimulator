@@ -97,6 +97,7 @@ The builder is idempotent. An asset folder that already has content is skipped u
 
 | Key | Action |
 |---|---|
+| Any key / mouse button | Leave the attract mode for the selection stage (not the console, Alt, Windows or volume / media keys) |
 | A/D, ←/→, Tab, 1–3 | Choose a cat on the selection stage |
 | Enter / Space | Confirm the cat |
 | WASD / mouse | Move / look |
@@ -107,10 +108,72 @@ The builder is idempotent. An asset folder that already has content is skipped u
 | E | Social (groom / headbutt) |
 | V | Dance |
 | F1 | Control legend |
-| F5 | Switch render mode: path tracer or Lumen HWRT |
-| F6 | Path tracer samples per pixel |
-| P | Photo |
+| P | Photo: freezes the frame and path-traces it at 256 spp |
 | Esc | Pause |
+
+**Rendering.** The game renders with Lumen HWRT (hit lighting, MegaLights, ray-traced translucency, TSR 75%). The path
+tracer is used only for photos (P) and for the verification's reference captures. It was dropped as a live mode:
+UE 5.9's real-time path tracer traces 1 sample per pixel per frame, and the denoiser turns that into a smeary,
+painterly image with ghost trails behind moving cats. The engine's development-build debug keys (F1 wireframe, F5
+shader complexity, …) are cleared in `DefaultInput.ini`.
+
+**Loading screen.** Nothing is shown in the game until it's ready to play. A loading screen with a step label, a
+progress bar and a detail line covers five steps:
+
+1. Load the map.
+2. Prepare ray tracing. The path tracer renders hidden for a few seconds while every material's ray-tracing shaders
+   load. Lumen's pipeline contains all of them and relinks in full whenever another one arrives (about 100 s of
+   relinking when Lumen starts first). The path tracer's partial pipelines link cheaply, so Lumen then links once.
+   This step also gets photo mode ready.
+3. Warm up Lumen.
+4. Stream textures and meshes.
+5. Settle the lighting (20 s with the compile queues empty, so Lumen's multi-frame accumulation converges).
+
+During the steps, the detail line shows "Compiling shaders x / y" (or "Loading cached shaders x / y" when the
+shader cache answers every job, as it does after the first launch) or "Preparing GPU pipelines x / y". The world renders
+hidden behind the overlay, because Unreal compiles shaders, builds pipelines and streams textures only for what it
+actually draws. `-NoCatLoading` turns the loading screen off, and `-CatVerify` runs skip it.
+
+**Attract mode.** After the loading screen the game plays itself until a key is pressed (`UCatDemoSubsystem`):
+
+- It cuts between the 25 Blender camera views in shuffled order, 7–10 s each, with a slow dolly, truck, crane, pan or
+  orbit around what the camera looks at. Moves are centred on the authored view and shortened when they would hit
+  a wall. Every cut goes through black: 0.7 s held so exposure and Lumen settle, a 1.2 s fade in and a 0.8 s fade out.
+- It renders with gameplay Lumen and the level's gameplay auto exposure. The camera has no post-process overrides,
+  unlike the 25 audit CineCameras, which are locked to the Blender exposure.
+- The three cats roam on their AI. While each cut is black, one to three of them are moved onto floor the camera
+  sees (navmesh, line of sight, nearer spots first) and kept within 2.2 m of that spot (4 m outdoors). Tag games
+  and long trips are off during the demo.
+- The music is a calm, generative piece for felt piano, pad and stereo reverb (`ECatGroove::Calm`), written for the
+  game. It never repeats exactly.
+- The overlay shows the title, a location card and a slowly pulsing "Press any key to begin...". The gameplay HUD
+  is hidden.
+- Any key or mouse button fades to the selection stage, and the selection music starts there. It never plays during
+  loading.
+- While the screen is black at the hand-over, the house is reset: props the cats knocked over, doors, the Roborock
+  and easter eggs go back to their placed state (`UCatDemoSubsystem::ResetHouse`).
+- `-NoCatDemo` goes straight to the selection stage. `-CatVerify` runs skip the demo.
+
+**First launch is slow.** A fresh machine compiles the game's shader permutations on its first run: ray-tracing
+hit groups, the path tracer, Lumen and MegaLights passes. The world builder only compiles what the editor needs. The
+results go to the local DerivedDataCache, so later launches start quickly.
+
+**No first-use hitches.** Interactions are measured with `-CatHitchProbe` (with `-NoCatDemo`). It confirms a cat
+after the loading screen, then swipes props (one per impact material), opens and closes every door type, spawns fur
+tufts and shows a toast, each twice. For each one it logs the worst frame (game / render / GPU) against the second
+before, and saves a screenshot to `Saved/HitchProbe/`. It also enables `stat dumphitches` at 32 ms. Fixes so far:
+
+- **Navmesh rebuilds when doors move.** `DataGatheringMode=Lazy` and `bDoFullyAsyncNavDataGathering=True`
+  (`DefaultEngine.ini`) gather navmesh geometry on worker threads. A door leaf also leaves the navmesh while it
+  moves and rejoins at its final pose. Each door swing used to stall the game thread for 115–320 ms; it now
+  stays at the normal frame time.
+- **Audio and fur-tuft pools.** All 12 audio emitters and 4 fur-tuft bursts are created at world start, behind the
+  loading screen, and reused. The bursts no longer rebuild their render proxies every frame.
+- **Shaders and pipelines.** No runtime PSO creation is logged (`-LogCmds="LogPSOHitching Verbose"`).
+
+**GPU stability.** `r.Lumen.AsyncCompute=0` (`DefaultEngine.ini`, `[SystemSettings]`): Lumen on the async compute
+queue crashed the GPU on an RTX 5080. It costs about 1–1.5% of frame time. `r.RDG.AsyncCompute` keeps its engine
+default (on).
 
 ## Phase 6 verification
 
@@ -157,9 +220,8 @@ How the captures work:
   on every frame, and the path tracer restarts accumulation each time, so it never gets past 1 spp.
 - **Path-tracer readiness.** A small scene view extension reads the view state's accumulated sample index. A
   path-traced capture is taken only once that index reaches `-CatCaptureSPP`.
-- **Frame pacing with a moving camera.** The pacing step pans Cam_09 by ±30° (up to 60°/s), then restores its
-  authored rotation. A static view would let the path tracer finish its samples and idle, so the step would
-  time empty frames.
+- **Frame pacing with a moving camera.** The pacing step (Lumen) pans Cam_09 by ±30° (up to 60°/s), the way the
+  follow camera moves in play, then restores its authored rotation.
 - **Shader warm-up.** Uncooked `-game` runs compile shaders on demand. Captures and frame-pacing windows
   start only once the shader queue is empty.
 
@@ -190,7 +252,7 @@ Game-side audit options:
 | `-CatGfxModes=1`, `2` or `12` | Path tracer, Lumen, or both. |
 | `-CatCaptureSPP=<n>` | Path-tracer samples per capture. The default is 128. |
 | `-CatGfxLumenViz=3,5,8,13` | After each Lumen shot, also capture these `r.Lumen.Visualize` modes. |
-| `-CatGfxVariants="base=\|a=cmd1;cmd2"` | A/B test in one launch: one Lumen pass per variant (a `pt_` name uses the path tracer), its console commands run first (cumulative). Extra commands: `cat.pp.LumenDiffuseColorBoost <v>` (post-process value), `cat.light.sun <scale>` / `cat.light.sky <scale>` (relative to the authored intensity; exposure stays on the authored sun), `cat.gfx.settle <s>` (Lumen convergence time per shot, default 4 s), `cat.gfx.hide <a,b>` (hide static meshes whose name contains a token; `cat.gfx.hide` alone restores), `cat.mat.scalar <token> <param> <value>` (dynamic-instance override of a scalar parameter on every slot whose material name contains the token). |
+| `-CatGfxVariants="base=\|a=cmd1;cmd2"` | A/B test in one launch: one Lumen pass per variant (a `pt_` name uses the path tracer), its console commands run first (cumulative). Extra commands: `cat.pp.LumenDiffuseColorBoost <v>` (post-process value), `cat.light.sun <scale>` / `cat.light.sky <scale>` (relative to the authored intensity; exposure stays on the authored sun), `cat.gfx.settle <s>` (Lumen convergence time per shot, default 24 s), `cat.gfx.hide <a,b>` (hide static meshes whose name contains a token; `cat.gfx.hide` alone restores), `cat.mat.scalar <token> <param> <value>` (dynamic-instance override of a scalar parameter on every slot whose material name contains the token). |
 
 Per-object diagnostics (run with Blender's Python, `python.exe -I`):
 
@@ -317,7 +379,7 @@ The gameplay verification (`/verify`) is separate and does not run during the au
     is in the neighbour house's full shadow in both renderers.
     The path tracer therefore swaps it out: the world builder makes a twin `<instance>_PT` on
     `M_FrostedPane_PT` (Masked TwoSidedFoliage), and `UCatGraphicsSubsystem` puts every slot that has a `_PT`
-    twin on it while Mode 1 runs and back when Mode 2 runs. The path tracer's foliage BSDF is a Lambertian
+    twin on it while the path tracer runs and back under Lumen. The path tracer's foliage BSDF is a Lambertian
     transmitter (diffuse = BaseColor, transmission = SubsurfaceColor), the same model as the blend's
     Translucent BSDF, so the pane is lit by the actual sun, sky and neighbouring walls. Its colours come from the
     blend's node values: 0.42 Translucent + 0.58 rough glass, folded to transmission ≈ (0.84, 0.83, 0.79).
@@ -350,7 +412,7 @@ The gameplay verification (`/verify`) is separate and does not run during the au
 - **Sun colour.** `LightColor` is an `FColor` that the renderer decodes as sRGB, so the linear Blender colour
   (1, 0.855, 0.675) is set with `set_light_color(..., True)`. With `False` the sun arrived as (1, 0.70, 0.41):
   about 0.23 EV dim and too orange, in both renderers.
-- **Path-tracer energy.** Mode 1 runs up to 16 bounces, the same as the blend's `max_bounces`. Cycles clamps
+- **Path-tracer energy.** The path tracer runs up to 16 bounces, the same as the blend's `max_bounces`. Cycles clamps
   indirect samples at 30 in absolute scene-linear units. UE's `r.PathTracing.MaxPathIntensity` is instead
   relative to the current exposure, so the equivalent is 36·2^ev: about 33 outdoors and up to about 1400
   in the dark bathrooms.
@@ -366,6 +428,16 @@ The gameplay verification (`/verify`) is separate and does not run during the au
   Mode 2 sets all four to 200, in `CatGraphicsSubsystem::ApplyMode` and in `DefaultEngine.ini`. With the
   defaults, interiors were up to 4.4 EV darker than Cycles; the downstairs bath was the worst. With 200 the
   five test interiors are 0.5–1.3 EV darker, with no visible fireflies. 1000 gave the same result.
+- **Surface-cache radiosity quality.** Lumen's GI rays and every reflection-ray hit read their bounce light from
+  the surface cache. Its default probes (every 4 texels, 4×4 rays, 4 frames accumulated) undersample small bright
+  windows, which shows up in mirrors as ring-shaped sparkles. Mode 2 uses probes every 2 texels, 8×8 rays and 16
+  accumulated frames (`ProbeSpacing`, `HemisphereProbeResolution`, `Temporal.MaxFramesAccumulated`), at about
+  +3.4 ms per frame. Converged on Cam_19 / Cam_22: dE 6.87 → 5.49 / 9.24 → 9.01; Cam_19's mirror 9.62 → 7.51.
+  Higher card resolution (`CardTexelDensityScale`, an 8K atlas) didn't help. An 8K atlas combined with these probe
+  settings breaks Lumen, because the radiosity trace atlas would exceed the 16384 texture limit. Convergence after
+  a teleport takes about 25 s, so audit captures settle 24 s. Even converged, Lumen mirrors show the reflected room
+  about 0.35 EV brighter than the room itself (the path tracer is within 0.2): the surface cache has less contact
+  shadowing than the main view's per-pixel gather.
 - **Selection stage.** The game starts in the family room by the sliding door, with the white couch beside
   the cats and the TV wall behind them. The stage actor's position, (250, −1205) in `ue_build_world.py`, is
   the authored shot. It was chosen with a Blender frustum raycast so the camera, 2.15 m east of the cats,
@@ -412,7 +484,10 @@ The gameplay verification (`/verify`) is separate and does not run during the au
   the SkyLight directly (`r.PathTracing.VisibleLights=2`) would display the pale lighting sky instead.
 - **Exposure calibration.** The sun is 80,000 lux (the spec range is 65k–95k). The SkyLight and the sky dome
   use the same scale, k = 80000/29. Each reference camera's fixed EV100 is `log2(k/1.2) − ev_exposure`, taken
-  from the Blender camera's exposure.
+  from the Blender camera's exposure. Audit captures lock exposure to that value. Gameplay uses histogram
+  auto-exposure from EV100 3.4 to 11.8: the darkest Blender camera's exposure − (0.5 + `AE_HEADROOM_EV` = 2) EV, so
+  dark rooms can brighten beyond the authored exposures, up to the brightest camera's + 0.5 EV, so outdoor views and
+  the sky stay as authored. It adapts at 5.6 EV/s up and 4.4 EV/s down (`AE_SPEED_SCALE` = 2).
 - **Fur-tuft FX.** `AFurTuftBurst` uses `/Game/FX/NS_FurTufts` (Niagara) when that asset exists. Otherwise it
   falls back to a self-simulated instanced-mesh burst that behaves the same, so fights always show fur
   without a hand-authored Niagara asset.

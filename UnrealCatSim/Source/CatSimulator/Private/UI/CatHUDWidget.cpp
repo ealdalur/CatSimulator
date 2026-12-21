@@ -4,6 +4,7 @@
 #include "CatCombatComponent.h"
 #include "CatEventSubsystem.h"
 #include "CatGraphicsSubsystem.h"
+#include "CatDemoSubsystem.h"
 #include "CatSelectionSubsystem.h"
 #include "Engine/World.h"
 #include "Styling/CoreStyle.h"
@@ -57,8 +58,7 @@ FText UCatHUDWidget::ModeText() const
 	{
 		return FText::GetEmpty();
 	}
-	const FString Auto = G->IsAutoSelecting() ? TEXT("  (benchmarking Mode 1...)") : TEXT("");
-	return FText::FromString(FString::Printf(TEXT("%s   %.0f fps%s"), *G->GetModeLabel(), G->GetSmoothedFps(), *Auto));
+	return FText::FromString(FString::Printf(TEXT("%s   %.0f fps"), *G->GetModeLabel(), G->GetSmoothedFps()));
 }
 
 FText UCatHUDWidget::ToastText() const
@@ -79,7 +79,7 @@ EVisibility UCatHUDWidget::InGameVisibility() const
 {
 	const UCatSelectionSubsystem* S = UCatSelectionSubsystem::Get(this);
 	const UCatGraphicsSubsystem* G = UCatGraphicsSubsystem::Get(this);
-	if ((S && S->IsActive()) || (G && G->IsPhotoMode()))
+	if ((S && S->IsActive()) || (G && G->IsPhotoMode()) || UCatDemoSubsystem::IsDemoActive(this))
 	{
 		return EVisibility::Collapsed;
 	}
@@ -137,8 +137,8 @@ TSharedRef<SWidget> UCatHUDWidget::RebuildWidget()
 		"Mouse  look      Space  jump / perch / mantle\n"
 		"C  crouch-stalk      LMB  paw swipe (doors, eggs, cats, props)\n"
 		"E  sniff > head-bonk > cuddle  (at speed: tag)\n"
-		"V  dance party      F5  render mode 1/2      F6  path-tracer spp\n"
-		"P  photo mode (256 spp)      F1  hide legend      Esc  menu\n"
+		"V  dance party      P  photo mode (path tracer, 256 spp)\n"
+		"F1  hide legend      Esc  menu\n"
 		"Fights: LMB combo, Shift+LMB or C+Space pounce, A/D/S+Space dodge");
 
 	auto MenuButton = [Self](const FText& Label, TFunction<void(ACatPlayerController*)> Action)
@@ -285,14 +285,6 @@ TSharedRef<SWidget> UCatHUDWidget::RebuildWidget()
 				]
 				+ SVerticalBox::Slot().AutoHeight()[MenuButton(LOCTEXT("Resume", "Resume"), [](ACatPlayerController* PC) { PC->TogglePauseMenu(); })]
 				+ SVerticalBox::Slot().AutoHeight()[MenuButton(LOCTEXT("Switch", "Switch Cat"), [](ACatPlayerController* PC) { PC->SwitchCat(); })]
-				+ SVerticalBox::Slot().AutoHeight()[MenuButton(LOCTEXT("Mode", "Render Mode: Path Tracer / Lumen HWRT (F5)"), [](ACatPlayerController* PC)
-				{
-					if (UCatGraphicsSubsystem* G = UCatGraphicsSubsystem::Get(PC)) G->ToggleMode();
-				})]
-				+ SVerticalBox::Slot().AutoHeight()[MenuButton(LOCTEXT("SPP", "Path Tracer SPP: 1 / 2 / 4 (F6)"), [](ACatPlayerController* PC)
-				{
-					if (UCatGraphicsSubsystem* G = UCatGraphicsSubsystem::Get(PC)) G->CyclePathTracerSPP();
-				})]
 				+ SVerticalBox::Slot().AutoHeight()[MenuButton(LOCTEXT("Quit", "Quit"), [](ACatPlayerController* PC) { PC->ConsoleCommand(TEXT("quit")); })]
 				+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0, 14, 0, 0)
 				[

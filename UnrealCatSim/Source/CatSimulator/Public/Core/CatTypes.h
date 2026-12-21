@@ -117,7 +117,9 @@ enum class ECatGroove : uint8
 	SelectionFunk,
 	Studio,
 	Chiptune,
-	Breakbeat
+	Breakbeat,
+	/** Attract / demo mode: slow generative felt piano + pad + reverb (stereo). */
+	Calm
 };
 
 /** Procedural voice events. */

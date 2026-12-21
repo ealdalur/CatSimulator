@@ -36,6 +36,8 @@ public:
 	bool WasKnockedOff() const { return bKnockedOff; }
 	/** Teleport back to the placed (rest) transform, at rest and asleep, as if never touched. */
 	UFUNCTION(BlueprintCallable, Category = "Prop") void ResetToRest();
+	/** Moved off its placed transform (or still moving). */
+	bool IsAwayFromRest() const;
 	int32 NumImpacts = 0;
 	static int32 NumKnockedOffTotal;
 

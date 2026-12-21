@@ -370,10 +370,11 @@ void ACatVerificationRunner::ShowHUD(bool bShow) const
 	}
 }
 
-// Unpaused Lumen convergence time before an audit capture (variant command "cat.gfx.settle <s>").
+// Unpaused Lumen convergence time before an audit capture (variant command "cat.gfx.settle <s>"). With 16-frame
+// radiosity accumulation the surface cache needs ~25 s after a teleport (Cam_19: -0.67 EV at 4 s, +0.03 at 32 s).
 static float& GfxLumenSettleSeconds()
 {
-	static float Seconds = 4.f;
+	static float Seconds = 24.f;
 	return Seconds;
 }
 
@@ -1757,8 +1758,8 @@ void ACatVerificationRunner::BuildSteps()
 		return true;
 	});
 
-	// ---- Gate 1: frame pacing in both modes ---------------------------------------------------
-	for (ECatRenderMode Mode : { ECatRenderMode::LumenHWRT, ECatRenderMode::PathTracer })
+	// ---- Gate 1: frame pacing (Lumen, the only gameplay mode; the path tracer is photo mode only) ----
+	for (ECatRenderMode Mode : { ECatRenderMode::LumenHWRT })
 	{
 		const FString Label = Mode == ECatRenderMode::PathTracer ? TEXT("mode1_pathtracer") : TEXT("mode2_lumen");
 		// Camera to pan during the window and its authored rotation (restored afterwards for the reference captures).
@@ -1768,10 +1769,6 @@ void ACatVerificationRunner::BuildSteps()
 			if (UCatGraphicsSubsystem* G = UCatGraphicsSubsystem::Get(this))
 			{
 				G->ApplyMode(Mode);
-				if (Mode == ECatRenderMode::PathTracer)
-				{
-					G->SetPathTracerSPP(1);
-				}
 			}
 			ACameraActor* Cam = ViewFromCamera(TEXT("Cam_09"));
 			Pan->Key = Cam;
@@ -2434,6 +2431,13 @@ void ACatVerificationRunner::BuildGraphicsAuditSteps()
 				{
 					if (bPT ? RunFrames >= 3.0 : (RunFrames >= 22.5 * GfxLumenSettleSeconds() && RunTime >= GfxLumenSettleSeconds()))
 					{
+						if (!bPT)
+						{
+							// unpaused Lumen settle = the shot rendered continuously: its mean frame time compares variant cost
+							const double Ms = 1000.0 * RunTime / FMath::Max(1.0, RunFrames);
+							Metrics->SetNumberField(TEXT("settle_ms_per_frame_") + Key, Ms);
+							UE_LOG(LogCatVerify, Display, TEXT("CATSIM_VERIFY gfx settle %s: %.0f frames in %.1f s = %.2f ms/frame"), *Key, RunFrames, RunTime, Ms);
+						}
 						if (APlayerController* P = PC())
 						{
 							P->SetPause(true);

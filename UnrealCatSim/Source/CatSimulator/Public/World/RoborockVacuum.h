@@ -36,6 +36,8 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category = "Roborock") void StartCleaning();
 	UFUNCTION(BlueprintCallable, Category = "Roborock") void ReturnToDock();
+	/** Back on the dock, switched off, no rider (house reset). */
+	void ResetToDock();
 	ERoborockState GetState() const { return State; }
 	ACatCharacter* GetRider() const { return Rider.Get(); }
 

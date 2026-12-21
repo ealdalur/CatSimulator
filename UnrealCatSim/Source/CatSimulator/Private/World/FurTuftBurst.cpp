@@ -3,6 +3,7 @@
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialInterface.h"
 #include "NiagaraFunctionLibrary.h"
@@ -38,7 +39,75 @@ AFurTuftBurst::AFurTuftBurst()
 	};
 	SetA = MakeSet(TEXT("TuftsA"));
 	SetB = MakeSet(TEXT("TuftsB"));
-	InitialLifeSpan = 4.f;
+	PrimaryActorTick.bStartWithTickEnabled = false;
+	SetHidden(true);
+}
+
+AFurTuftBurst* AFurTuftBurst::SpawnIdle(UWorld* World)
+{
+	FActorSpawnParameters P;
+	P.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+	P.ObjectFlags |= RF_Transient;
+	AFurTuftBurst* B = World->SpawnActor<AFurTuftBurst>(AFurTuftBurst::StaticClass(), FTransform(FVector(0, 0, -50000.f)), P);
+	if (B)
+	{
+		B->MakeMaterials();
+		B->Release();
+	}
+	return B;
+}
+
+void AFurTuftBurst::Prewarm(UWorld* World, int32 Num)
+{
+	if (!World)
+	{
+		return;
+	}
+	int32 Have = 0;
+	for (TActorIterator<AFurTuftBurst> It(World); It; ++It)
+	{
+		++Have;
+	}
+	for (int32 I = Have; I < Num; ++I)
+	{
+		SpawnIdle(World);
+	}
+}
+
+void AFurTuftBurst::MakeMaterials()
+{
+	if (MatA)
+	{
+		return;
+	}
+	UMaterialInterface* Base = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/FX/M_FurTuft.M_FurTuft"), nullptr, LOAD_Quiet | LOAD_NoWarn);
+	if (!Base)
+	{
+		Base = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
+	}
+	if (Base)
+	{
+		MatA = UMaterialInstanceDynamic::Create(Base, this);
+		MatB = UMaterialInstanceDynamic::Create(Base, this);
+		SetA->SetMaterial(0, MatA);
+		SetB->SetMaterial(0, MatB);
+	}
+}
+
+FString AFurTuftBurst::DebugState() const
+{
+	return FString::Printf(TEXT("%s busy %d hidden %d tick %d A %d inst proxy %d vis %d | B %d inst proxy %d vis %d at %s"), *GetName(), bBusy, IsHidden(), IsActorTickEnabled(),
+		SetA->GetInstanceCount(), SetA->SceneProxy != nullptr, SetA->IsVisible(), SetB->GetInstanceCount(), SetB->SceneProxy != nullptr, SetB->IsVisible(), *GetActorLocation().ToCompactString());
+}
+
+void AFurTuftBurst::Release()
+{
+	bBusy = false;
+	Tufts.Reset();
+	SetA->ClearInstances();
+	SetB->ClearInstances();
+	SetActorHiddenInGame(true);
+	SetActorTickEnabled(false);
 }
 
 void AFurTuftBurst::Spawn(UWorld* World, const FVector& Location, const FVector& Direction, const FLinearColor& ColorA, const FLinearColor& ColorB, int32 Count)
@@ -66,30 +135,43 @@ void AFurTuftBurst::Spawn(UWorld* World, const FVector& Location, const FVector&
 			return;
 		}
 	}
-	FActorSpawnParameters P;
-	P.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-	if (AFurTuftBurst* B = World->SpawnActor<AFurTuftBurst>(AFurTuftBurst::StaticClass(), FTransform(Location), P))
+	// reuse an idle burst (prewarmed during loading); spawn one only if every burst is in the air
+	AFurTuftBurst* B = nullptr;
+	for (TActorIterator<AFurTuftBurst> It(World); It; ++It)
 	{
+		if (!It->bBusy)
+		{
+			B = *It;
+			break;
+		}
+	}
+	if (!B)
+	{
+		B = SpawnIdle(World);
+	}
+	if (B)
+	{
+		B->SetActorLocation(Location);
 		B->Init(Direction, ColorA, ColorB, Count);
 	}
 }
 
 void AFurTuftBurst::Init(const FVector& Direction, const FLinearColor& A, const FLinearColor& B, int32 Count)
 {
-	UMaterialInterface* Base = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/FX/M_FurTuft.M_FurTuft"), nullptr, LOAD_Quiet | LOAD_NoWarn);
-	if (!Base)
+	MakeMaterials();
+	if (MatA && MatB)
 	{
-		Base = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
+		MatA->SetVectorParameterValue(TEXT("Color"), A);
+		MatB->SetVectorParameterValue(TEXT("Color"), B);
 	}
-	if (Base)
-	{
-		UMaterialInstanceDynamic* MA = UMaterialInstanceDynamic::Create(Base, this);
-		MA->SetVectorParameterValue(TEXT("Color"), A);
-		SetA->SetMaterial(0, MA);
-		UMaterialInstanceDynamic* MB = UMaterialInstanceDynamic::Create(Base, this);
-		MB->SetVectorParameterValue(TEXT("Color"), B);
-		SetB->SetMaterial(0, MB);
-	}
+	SetA->ClearInstances();
+	SetB->ClearInstances();
+	Tufts.Reset();
+	Age = 0.f;
+	FloorZ = -1.0e9f;
+	bBusy = true;
+	SetActorHiddenInGame(false);
+	SetActorTickEnabled(true);
 	const FVector O = GetActorLocation();
 	FHitResult Hit;
 	FCollisionQueryParams Q(SCENE_QUERY_STAT(FurFloor), false);
@@ -112,9 +194,22 @@ void AFurTuftBurst::Init(const FVector& Direction, const FLinearColor& A, const 
 		T.Size = FMath::FRandRange(0.6f, 1.2f);
 		T.Set = (I % 3 == 2) ? 1 : 0;
 		T.bLanded = false;
-		UInstancedStaticMeshComponent* Set = T.Set ? SetB : SetA;
-		T.Instance = Set->AddInstance(FTransform(T.R, T.P, FVector(0.03f, 0.012f, 0.012f) * T.Size), true);
 		Tufts.Add(T);
+	}
+	// one batched add per set (no per-instance navigation / render updates)
+	TArray<FTransform> XA, XB;
+	TArray<int32> Slot;
+	for (const FTuft& T : Tufts)
+	{
+		TArray<FTransform>& X = T.Set ? XB : XA;
+		Slot.Add(X.Num());
+		X.Add(FTransform(T.R, T.P, FVector(0.03f, 0.012f, 0.012f) * T.Size));
+	}
+	SetA->AddInstances(XA, false, true, false);
+	SetB->AddInstances(XB, false, true, false);
+	for (int32 I = 0; I < Tufts.Num(); ++I)
+	{
+		Tufts[I].Instance = Slot[I];
 	}
 }
 
@@ -148,10 +243,9 @@ void AFurTuftBurst::Tick(float Dt)
 		const FVector Scale = FVector(0.03f, 0.012f, 0.012f) * T.Size * FMath::Max(0.001f, Fade);
 		(T.Set ? SetB : SetA)->UpdateInstanceTransform(T.Instance, FTransform(T.R, T.P, Scale), true, false, true);
 	}
-	SetA->MarkRenderStateDirty();
-	SetB->MarkRenderStateDirty();
+	// incremental instance updates only (an explicit MarkRenderStateDirty rebuilt both render proxies every frame)
 	if (Age > 3.4f)
 	{
-		Destroy();
+		Release();
 	}
 }

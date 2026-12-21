@@ -94,11 +94,31 @@ void ACatAIController::SetState(ECatAIState S, float Duration)
 	}
 }
 
+void ACatAIController::SetLeash(const FVector& Center, float Radius)
+{
+	LeashCenter = Center;
+	LeashRadius = FMath::Max(0.f, Radius);
+}
+
+void ACatAIController::OnTeleported()
+{
+	StopMovement();
+	ActiveLink.Reset();
+	GoalCat.Reset();
+	GoalProp.Reset();
+	if (ACatCharacter* C = Cat())
+	{
+		C->ClearLookAt();
+	}
+	SetState(ECatAIState::Idle, FMath::FRandRange(1.f, 3.5f)); // a moment in frame before wandering off
+}
+
 bool ACatAIController::StartWander(float Radius)
 {
 	UNavigationSystemV1* Nav = FNavigationSystem::GetCurrent<UNavigationSystemV1>(GetWorld());
 	FNavLocation Out;
-	if (!Nav || !Nav->GetRandomReachablePointInRadius(GetPawn()->GetActorLocation(), Radius, Out))
+	const FVector Origin = IsLeashed() ? LeashCenter : GetPawn()->GetActorLocation();
+	if (!Nav || !Nav->GetRandomReachablePointInRadius(Origin, IsLeashed() ? LeashRadius : Radius, Out))
 	{
 		return false;
 	}
@@ -152,7 +172,7 @@ bool ACatAIController::StartPerchTrip()
 	for (const FCatPerch& P : D->GetPerches())
 	{
 		const float Dist = FVector::Dist(P.Top, C->GetActorLocation());
-		if (Dist > 2600.f)
+		if (Dist > 2600.f || !InLeash(P.Top, 1.3f))
 		{
 			continue;
 		}
@@ -201,7 +221,7 @@ bool ACatAIController::StartSocial()
 		}
 		const float Dist = FVector::Dist(O->GetActorLocation(), C->GetActorLocation());
 		const float Score = (O->IsPlayerCat() ? 1.5f : 1.f) / (1.f + Dist / 600.f) + FMath::FRand() * 0.3f;
-		if (Dist < 2000.f && Score > BestScore)
+		if (Dist < 2000.f && InLeash(O->GetActorLocation(), 1.5f) && Score > BestScore)
 		{
 			BestScore = Score;
 			Best = O;
@@ -293,13 +313,15 @@ void ACatAIController::ChooseActivity()
 		{ 5, 0.25f },                          // stretch
 		{ 6, 0.35f + 0.3f * Energy },          // follow the player around
 	};
+	// leashed (demo shot): stay in frame - no prop hunts across the house, no player to follow, more wandering
+	auto Weight = [this](const FOpt& O) { return !IsLeashed() ? O.W : (O.Id == 4 || O.Id == 6) ? 0.f : O.Id == 1 ? O.W * 1.4f : O.W; };
 	float Sum = 0.f;
-	for (const FOpt& O : Opts) Sum += O.W;
+	for (const FOpt& O : Opts) Sum += Weight(O);
 	float Pick = FMath::FRandRange(0.f, Sum);
 	int32 Choice = 0;
 	for (const FOpt& O : Opts)
 	{
-		Pick -= O.W;
+		Pick -= Weight(O);
 		if (Pick <= 0.f) { Choice = O.Id; break; }
 	}
 	bool bOk = false;
@@ -367,9 +389,9 @@ void ACatAIController::OnArrived(bool bSuccess)
 			{
 				Act = ECatSocialAct::Cuddle;
 			}
-			if (Personality(C, 0) > 0.7f && FMath::FRand() < 0.25f)
+			if (Personality(C, 0) > 0.7f && FMath::FRand() < 0.25f && !IsLeashed())
 			{
-				Act = ECatSocialAct::Tag; // zoomies instigator
+				Act = ECatSocialAct::Tag; // zoomies instigator (not in the attract mode: tag races out of the shot)
 			}
 			C->SocialComp->StartAct(O, Act, true);
 			SetState(ECatAIState::Socialize, Act == ECatSocialAct::Cuddle ? 1.0e6f : 3.f);
@@ -779,7 +801,12 @@ void ACatAIController::Tick(float Dt)
 	}
 	if (UCatEventSubsystem* Ev = UCatEventSubsystem::Get(this))
 	{
-		if (Ev->IsTagActive() || State == ECatAIState::TagChase || State == ECatAIState::TagRun)
+		if (IsLeashed() && (State == ECatAIState::TagChase || State == ECatAIState::TagRun))
+		{
+			StopMovement();
+			SetState(ECatAIState::Idle, 1.f);
+		}
+		else if (!IsLeashed() && (Ev->IsTagActive() || State == ECatAIState::TagChase || State == ECatAIState::TagRun))
 		{
 			TickTag(Dt);
 			if (State == ECatAIState::TagChase || State == ECatAIState::TagRun)

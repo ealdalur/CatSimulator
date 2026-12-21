@@ -503,7 +503,18 @@ def light_path_transparency(mat):
     rays = _light_path_rays(mix.inputs[0])
     if not rays:
         return None
-    return dict(rays=sorted(rays), color=[round(float(x), 4) for x in tr.inputs["Color"].default_value[:3]])
+    r = dict(rays=sorted(rays), color=[round(float(x), 4) for x in tr.inputs["Color"].default_value[:3]])
+    # what camera / glossy rays see: a Mix(fac, A, B) of a Principled and a Translucent BSDF (the shower curtain) is
+    # recorded as the Translucent weight, so UE splits the fabric into the same diffuse reflection / Lambertian
+    # transmission fractions (TwoSidedFoliage BaseColor / SubsurfaceColor)
+    surf = mix.inputs[1].links[0].from_node if mix.inputs[1].is_linked else None
+    if surf is not None and surf.bl_idname == "ShaderNodeMixShader" and not surf.inputs[0].is_linked \
+            and surf.inputs[1].is_linked and surf.inputs[2].is_linked:
+        a, b = (surf.inputs[i].links[0].from_node.bl_idname for i in (1, 2))
+        fac = float(surf.inputs[0].default_value)
+        if {a, b} == {"ShaderNodeBsdfPrincipled", "ShaderNodeBsdfTranslucent"}:
+            r["translucent_weight"] = round(fac if b == "ShaderNodeBsdfTranslucent" else 1.0 - fac, 4)
+    return r
 
 
 # ----------------------------------------------------------------------------------------------

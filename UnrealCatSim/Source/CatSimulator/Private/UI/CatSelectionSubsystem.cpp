@@ -3,6 +3,7 @@
 #include "CatAIController.h"
 #include "CatEventSubsystem.h"
 #include "CatFxSynthComponents.h"
+#include "CatLoadingSubsystem.h"
 #include "CineCameraActor.h"
 #include "CineCameraComponent.h"
 #include "Components/CapsuleComponent.h"
@@ -332,16 +333,29 @@ void UCatSelectionSubsystem::BeginSelection(APlayerController* PC, bool bBlendCa
 	PC->SetInputMode(Mode);
 	PC->SetShowMouseCursor(true);
 	PC->bEnableMouseOverEvents = true;
-	Stage->Music->SetGroove(ECatGroove::SelectionFunk, 0.7f);
+	// the selection music belongs to the selection screen: not while the loading overlay still covers it
+	bMusicPending = true;
 	bActive = true;
+	UpdateMusic();
 	BeginTime = W->GetTimeSeconds();
 	Focus = -1;
 	SetFocus(1);
 }
 
+void UCatSelectionSubsystem::UpdateMusic()
+{
+	if (bActive && bMusicPending && Stage.IsValid() && !UCatLoadingSubsystem::IsLoading(this))
+	{
+		bMusicPending = false;
+		Stage->Music->SetGroove(ECatGroove::SelectionFunk, 0.7f);
+		UE_LOG(LogCatSim, Log, TEXT("Selection: music started"));
+	}
+}
+
 void UCatSelectionSubsystem::EndSelection()
 {
 	bActive = false;
+	bMusicPending = false;
 	if (Stage.IsValid())
 	{
 		Stage->Music->SetGroove(ECatGroove::None, 0.f);
@@ -422,9 +436,9 @@ void UCatSelectionSubsystem::UpdateHover(APlayerController* PC)
 
 void UCatSelectionSubsystem::Confirm(APlayerController* PC, int32 Index)
 {
-	if (!bActive || !PC)
+	if (!bActive || !PC || (Index < 0 && GetWorld()->GetTimeSeconds() - BeginTime < 0.4))
 	{
-		return;
+		return; // the key that left the attract mode must not also pick a cat
 	}
 	const int32 Pick = Index >= 0 ? Index : Focus;
 	ACatCharacter* Chosen = GetCat(Pick);

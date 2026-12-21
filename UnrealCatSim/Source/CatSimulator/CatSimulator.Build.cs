@@ -25,7 +25,7 @@ public class CatSimulator : ModuleRules
 			"UMG", "Slate", "SlateCore",
 			"AudioMixer", "AudioExtensions", "SignalProcessing",
 			"PhysicsCore", "Chaos", "AnimationCore", "Json", "JsonUtilities",
-			"CinematicCamera", "RenderCore", "RHI", "Renderer", "Niagara", "AssetRegistry"
+			"CinematicCamera", "RenderCore", "RHI", "Renderer", "Niagara", "AssetRegistry", "MoviePlayer"
 		});
 
 		PrivateDependencyModuleNames.AddRange(new string[] { "Projects", "ImageWrapper", "ImageCore" });

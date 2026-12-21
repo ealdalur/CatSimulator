@@ -50,6 +50,8 @@ SUN_LUX = 80000.0
 # Blender-unit radiance the Glass_Frosted windows add as emissive (Cycles reference ~0.86 minus what transmits)
 FROST_DAYLIGHT_GLOW = 0.65
 LUMEN_DIFFUSE_COLOR_BOOST = 1.5
+AE_HEADROOM_EV = 2.0  # gameplay auto-exposure may brighten dark rooms this far beyond the darkest Blender camera
+AE_SPEED_SCALE = 2.0  # gameplay auto-exposure adaptation speed (x the original 2.8 up / 2.2 down EV/s)
 REPORT = {"steps": sorted(STEPS), "warnings": [], "alignment": {}, "counts": {}}
 
 EAL = unreal.EditorAssetLibrary
@@ -812,6 +814,12 @@ def remap_mesh_materials(sm, M, vehicle_paint_names=None):
                     t = sum(max(0.0, min(1.0, x)) for x in lp["color"][:3]) / 3.0
                     unreal.MaterialEditingLibrary.set_material_instance_scalar_parameter_value(new, "LightPathTransparent", t)
                     log("  shower curtain light path:", lp["rays"], "transparent %.3f" % t)
+                if lp and "translucent_weight" in lp:
+                    # camera-ray Mix(Principled, Translucent): reflection / transmission split of the print
+                    unreal.MaterialEditingLibrary.set_material_instance_scalar_parameter_value(new, "TranslucentWeight", lp["translucent_weight"])
+                    log("  shower curtain translucent weight %.3f" % lp["translucent_weight"])
+                else:
+                    warn("shower curtain: no translucent_weight in the light-path manifest (rerun the exporter lightpath step)")
                 unreal.MaterialEditingLibrary.update_material_instance(new)
                 tex = unreal.MaterialEditingLibrary.get_material_instance_texture_parameter_value(new, "BaseColorTex")
                 log("  shower curtain:", sm.get_name(), "slot", slot, "from", src.get_path_name() if src else None, "tex", tex.get_name() if tex else None)
@@ -1261,11 +1269,16 @@ def build_level(M):
             s.set_editor_property(name, value)
         except Exception as e:  # noqa: BLE001
             warn("pp %s: %s" % (name, e))
+    # Gameplay metering may brighten dark rooms AE_HEADROOM_EV beyond the darkest Blender camera exposure; bright
+    # views stay capped at the brightest Blender camera (+2 EV there darkened the outdoors and the sky too much).
+    # The audit cameras below lock their exposure to the Blender value instead. Some limit is still wanted:
+    # unbounded histogram metering would lift a dark closet or a night-time room to mid-grey.
+    ae_lo, ae_hi = min(evs) - 0.5 - AE_HEADROOM_EV, max(evs) + 0.5
     pp("auto_exposure_method", unreal.AutoExposureMethod.AEM_HISTOGRAM)
-    pp("auto_exposure_min_brightness", min(evs) - 0.5)
-    pp("auto_exposure_max_brightness", max(evs) + 0.5)
-    pp("auto_exposure_speed_up", 2.8)
-    pp("auto_exposure_speed_down", 2.2)
+    pp("auto_exposure_min_brightness", ae_lo)
+    pp("auto_exposure_max_brightness", ae_hi)
+    pp("auto_exposure_speed_up", 2.8 * AE_SPEED_SCALE)
+    pp("auto_exposure_speed_down", 2.2 * AE_SPEED_SCALE)
     pp("auto_exposure_bias", 0.0)
     # Lumen loses energy per diffuse bounce, so rooms lit by several bounces sit 0.6-1.4 EV under Cycles while the
     # path tracer matches (sun / sky decomposition, tools/graphics_audit/diag_light_split.py). Diffuse Color Boost
@@ -1285,7 +1298,7 @@ def build_level(M):
         pp("film_shoulder", 0.28)
         pp("color_saturation", unreal.Vector4(1.04, 1.04, 1.04, 1.0))
     ppv.set_editor_property("settings", s)
-    REPORT["counts"]["ae_ev100_range"] = [min(evs) - 0.5, max(evs) + 0.5]
+    REPORT["counts"]["ae_ev100_range"] = [ae_lo, ae_hi]
 
     # ---- audio reverb volumes
     def reverb(name, decay, density, diffusion, gain, hf, early, late):

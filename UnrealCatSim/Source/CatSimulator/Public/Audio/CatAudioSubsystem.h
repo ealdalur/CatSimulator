@@ -21,6 +21,9 @@ public:
 	int32 NumFoleyPlayed = 0;
 
 	virtual bool DoesSupportWorldType(const EWorldType::Type WorldType) const override { return WorldType == EWorldType::Game || WorldType == EWorldType::PIE; }
+	/** Spawns the whole emitter pool (and the fur-tuft pool) at world start, behind the loading screen: the first
+	 *  impacts / door sounds / fights of a session must not spawn actors and start synth voices mid-game. */
+	virtual void OnWorldBeginPlay(UWorld& InWorld) override;
 
 private:
 	ACatAudioEmitter* Acquire(const FVector& Location, float MinGap);
