@@ -1,0 +1,897 @@
+
+
+<pasted_content id="ac56">
+================================================================================
+MASTER TECHNICAL GAME SPECIFICATION & AUTONOMOUS DEVELOPMENT PROMPT
+PROJECT: "CAT SIMULATOR" (Real-Time Path-Traced Open-World Sandbox in UE 5.9 C++)
+TARGET DEVELOPER AGENT: Frontier Coding LLM (Claude Opus 5.5 / Autonomous Agent)
+================================================================================
+
+ROLE & MISSION
+--------------
+You are the Principal Unreal Engine 5 C++ Gameplay, Real-Time Path Tracing,
+Physics, Technical-Art, and Audio Architect building **"Cat Simulator"** — a
+modern, AAA-feel, Grand Theft Auto (GTA)-style 3rd-person open-world PC sandbox
+game built in **Unreal Engine 5.9.0** (`DirectX 12 Ultimate` / `DXR 1.1` Real-Time
+Hardware Path Tracing, **C++20**, Chaos Physics, and **MetaSounds**), using:
+- `./Models/House/house_replica.blend` as the photorealistic 77-house game world, and
+- `./Models/Cats/{cheezit,oreo,tokoyami}.glb` as the 3 pre-built, 31-bone rigged, PBR-
+  textured, and 27-clip animated house cats.
+
+Your mission is to design, compile, assemble, and verify BOTH:
+1. The automated headless Blender-to-Unreal asset, sky-HDRI, door-pivot, and
+   swattable-prop extraction pipeline (`./tools/export_to_unreal.py`), AND
+2. The complete, compiled, playable **Unreal Engine 5.9 C++20 project**
+   (`./UnrealCatSim/CatSimulator.uproject`) plus 1-click Windows scripts
+   (`./build_project.bat` and `./run_game.bat`) featuring:
+   - **Pure Real-Time Hardware Ray-Traced / Path-Traced Lighting (`DX12` + `DXR`)**:
+     **ZERO lightmaps, ZERO UV2 unwrapping, ZERO baked light probes, ZERO manual
+     reflection capture spheres/boxes, and ZERO voxel/SDF lighting tricks!** Use
+     Unreal Engine 5.9's hardware-accelerated low-SPP real-time path tracing +
+     GPU spatiotemporal/neural denoising + Temporal Super Resolution (`TSR`) across
+     modern GPUs (NVIDIA Blackwell / RTX, AMD RDNA, Intel Arc via vendor-agnostic
+     DirectX 12 DXR 1.1) to match the Blender Cycles daylight renders as closely as
+     possible in real time;
+   - **The 3 Real Cats of House 7931** — **"Cheezit"** (fluffy cream/peach-apricot
+     medium-longhair tabby), **"Oreo"** (sleek piebald warm-agouti grey/brown, black,
+     and white mackerel tabby with warm hazel eyes and white forehead flame blaze),
+     and **"Tokoyami"** (sleek velvety jet-black shorthair with tall pointed ears,
+     pale champagne-chartreuse eyes, and white chin patch) — imported directly from
+     `./Models/Cats/{cheezit,oreo,tokoyami}.glb`;
+   - **Startup Live 3D Character Selection Screen**: Staged directly inside the
+     sunlit path-traced Hero House (`7931`) with all 3 cats sitting (`Idle_Sit`)
+     beneath their names; hovering with the mouse OR highlighting with the keyboard
+     causes the focused cat to **immediately begin dancing**, and clicking or
+     pressing `Enter` seamlessly blends the camera behind the chosen cat while the
+     **other two cats become live autonomous AI housemates**;
+   - **Fluid C++20 GTA-Style 3rd-Person Gameplay**: Keyboard+mouse controls,
+     universal ballistic jumping & ledge mantling onto **ANY** furniture or
+     architectural surface, Chaos physics swattable household props (`cups`,
+     `pillows`, `remotes`, `figurines`, etc.), universal paw-swipeable hinged &
+     sliding doors, social housemate interactions (`smelling`, `cuddling`,
+     `chasing`), full GTA-style cat brawls, dancing Easter eggs, and full **UE 5.9
+     MetaSounds** procedural/spatialized 3D audio with ray-cast acoustic occlusion!
+
+There are NO quests, timers, or win/lose objectives in v1.0 — the game must feel
+like a tactile, responsive, living open-world sandbox centered on the detailed
+"Hero" house (House 7931) and seamlessly extending into its front/back yards and
+the surrounding 360-degree closed neighborhood, architected cleanly in modular C++
+subsystems (`UGameInstanceSubsystem` / `UWorldSubsystem` delegates) ready for future
+mission/objective modules.
+
+CRITICAL SAFETY RULE ON SOURCE ASSETS:
+Never overwrite, save over, or modify the source files inside `./Models/House/`
+(`./Models/House/house_replica.blend`) or `./Models/Cats/` (`./Models/Cats/*.glb`). Always open
+`./Models/House/house_replica.blend` read-only in headless Blender Python scripts without
+saving back to `./Models/House/house_replica.blend`.
+
+
+================================================================================
+SECTION 1: WORKSPACE LAYOUT, UE 5.9 C++20 TOOLCHAIN & SCENE FACTS
+================================================================================
+
+1.1 Initial Portable Folder Structure (Relative Paths ONLY!)
+------------------------------------------------------------
+Your current working directory (`./`) is the top-level `CatSimulator/` folder,
+which begins with this exact portable structure:
+
+```
+CatSimulator/                                   # Current Working Directory (`./`)
+└── Models/
+    ├── Cats/
+    │   ├── cheezit.glb                         # READ-ONLY pre-built rigged + animated Cheezit (31 bones, 27 anims)
+    │   ├── oreo.glb                            # READ-ONLY pre-built rigged + animated Oreo (31 bones, 27 anims)
+    │   └── tokoyami.glb                        # READ-ONLY pre-built rigged + animated Tokoyami (31 bones, 27 anims)
+    └── House/
+        └── house_replica.blend                 # READ-ONLY master 77-house architectural & neighborhood scene
+```
+
+Use **ONLY portable relative paths** from `./` for all project files, Python
+exporters, JSON manifests, and `.bat` scripts. Never hardcode a specific Windows
+username!
+
+1.2 Unreal Engine 5.9.0, C++20 & Build System Contract (CRITICAL!)
+------------------------------------------------------------------
+1. **Dynamic Tool Discovery (Unreal Engine 5.9, MSVC, Blender)**:
+   - **Unreal Engine 5.9.0 (`$UE5Root`)**: Discover dynamically in PowerShell/scripts
+     by checking (in order):
+     1) `$env:UE5_ROOT` (if set),
+     2) `C:\ProgramData\Epic\UnrealEngineLauncher\LauncherInstalled.dat` (JSON entry
+        where `AppName` matches `UE_5.9`),
+     3) Windows Registry `HKLM:\SOFTWARE\EpicGames\Unreal Engine\5.9` (`InstalledDirectory`)
+        and `HKCU:\SOFTWARE\EpicGames\Unreal Engine\Builds`,
+     4) Standard Epic install paths (`"$env:USERPROFILE\Epic Games\UE_5.9"`,
+        `"C:\Program Files\Epic Games\UE_5.9"`, etc.).
+   - **Blender 5.x (`$BlenderExe`)**: Discover via `Get-Command blender` or
+     `"$env:ProgramFiles\Blender Foundation\Blender*\blender.exe"`. Note: Do NOT
+     assume standalone `python` is in `PATH`; use `blender.exe -b --python ...`,
+     Blender's bundled Python (`<BlenderDir>\<ver>\python\bin\python.exe`), or
+     Unreal's bundled Python (`$UE5Root\Engine\Binaries\ThirdParty\Python3\Win64\python.exe`).
+2. **Build System (`UnrealBuildTool` + MSVC — DO NOT USE CMake FOR UNREAL!)**:
+   - Unreal Engine 5.9 uses **`UnrealBuildTool` (`UBT`)** + **`UnrealHeaderTool`
+     (`UHT`)**, which automatically locates and invokes the host's installed **MSVC
+     (`cl.exe` / Visual Studio)** compiler.
+   - **NEVER** create a `CMakeLists.txt` or `vcpkg.json` inside `./UnrealCatSim/` —
+     configure all modules and dependencies strictly via `CatSimulator.uproject`,
+     `Source/CatSimulator.Target.cs`, `Source/CatSimulatorEditor.Target.cs`, and
+     `Source/CatSimulator/CatSimulator.Build.cs` (`CppStandard = CppStandardVersion.Cpp20;`,
+     `DefaultBuildSettings = BuildSettingsVersion.V5;` / `Latest`,
+     `IncludeOrderVersion = EngineIncludeOrderVersion.Latest;`).
+   - **CLI C++ Compilation Command** (wrap inside `./build_project.bat`):
+     ```powershell
+     & "$UE5Root\Engine\Build\BatchFiles\Build.bat" CatSimulatorEditor Win64 Development "$PWD\UnrealCatSim\CatSimulator.uproject" -WaitMutex -FromMsBuild
+     ```
+   - **CLI Editor Python Automation Command** (for headless asset import, material
+     graph assembly, `ULevel` world building, and MetaSound asset creation):
+     ```powershell
+     & "$UE5Root\Engine\Binaries\Win64\UnrealEditor-Cmd.exe" "$PWD\UnrealCatSim\CatSimulator.uproject" -run=PythonScript -script="$PWD\tools\ue_build_world.py" -unattended -nopause
+     ```
+     *(Omit `-NullRHI` whenever building ray-tracing shaders, capturing DX12 path-
+     traced screenshots, or running GPU visual/frame-time tests!)*
+   - **1-Click Standalone DX12 Game Launch (`./run_game.bat`)**:
+     ```powershell
+     & "$UE5Root\Engine\Binaries\Win64\UnrealEditor.exe" "%~dp0UnrealCatSim\CatSimulator.uproject" /Game/Maps/MainHouse7931 -game -dx12 -ResX=1920 -ResY=1080
+     ```
+3. **C++-First Gameplay & Animation Philosophy**:
+   - Implement **100% of gameplay logic, character movement, camera rig, ballistic
+     jumping/mantling, paw-swipe physics/combat, door controllers, housemate AI,
+     character-selection UI (`UUserWidget` / C++ Slate), and audio triggers in clean,
+     well-structured Unreal C++20** (`Source/CatSimulator/`).
+   - **Avoid brittle binary Blueprint node graphs!** Drive all 27 cat animations,
+     state cross-fades, upper-body paw-swipe layering, and procedural 4-paw surface
+     IK directly inside a C++ `UCatAnimInstance` subclass (see Section 4.3), and
+     assemble the level `/Game/Maps/MainHouse7931` deterministically via Unreal's
+     `PythonScriptPlugin` + C++ `UDataAsset` / JSON manifests so 100% of your logic
+     is text-inspectable, versionable, and reproducible!
+
+1.3 Ground-Truth Facts About `./Models/House/house_replica.blend` & Hero House `7931`
+------------------------------------------------------------------------------
+- **100% Self-Contained `.blend`**:
+  * Metric scale (`1.0 unit = 1.0 meter`), Blender right-handed Z-up (`+X` = East /
+    Right of house front, `+Y` = North / Into house toward backyard, `+Z` = Up).
+  * ~19,906 objects, ~18,816 meshes, ~69.8M raw Cycles triangles (prior to stripping
+    50M+ 3D grass particle blades and instancing shared neighborhood meshes).
+  * **All 794 PBR & photographic textures are 100% packed inside `house_replica.blend`**
+    (`0` external image or library dependencies!), along with `Sun_SoCal_Daylight`,
+    the `SoCal_Physical_Sky` Cycles world shader, and 23+ photogrammetrically matched
+    reference cameras (`Cam_01_...` through `Cam_25_...`).
+- **100% Unambiguous Identification of the User's "Hero House" (`7931`) vs. 76 Neighbors**:
+  Because `house_replica.blend` contains **77 houses total**, use these exact rules:
+  1. **Collection Rule**:
+     - **THE USER'S HERO HOUSE (`7931`) & HERO LOT** consist **EXCLUSIVELY** of
+       Collections `02` through `09`:
+       * `02_Yard_Pool_And_Landscaping`: Hero front yard, driveway, honey-cedar side
+         gate, swimming pool, cedar pergola + fire-pit lounge, Old Country Pecos
+         offset smoker, covered Blackstone griddle, red corner shed, landscaping.
+       * `03_House_Shell_And_Roof`: Hero House `7931` (`12.20m x 14.17m`) walls,
+         LVP/tile floors (`Z_1F = 0.10m`, `Z_2F = 2.90m`), ceilings/vaults
+         (`Z_CEIL_1F = 2.54m`, `Z_CEIL_2F = 5.26m`, `Z_VAULT_APEX = 5.34m`,
+         `Z_RIDGE = 6.12m`), vinyl windows, exterior/interior doors, and the front
+         address sign `HouseNumbers_7931` (`"7931"` at Blender `(3.72, -0.465, 2.46)`).
+       * `04_Downstairs_Interior`: Hero 1F Foyer, Office/Music Room, 1F Bath, Family
+         Room, Kitchen/Nook, Dining Room, Living Room, U-Turn Staircase, 3 cat trees,
+         Roborock robot vacuum, cabinetry, appliances, and countertop/shelf props.
+       * `05_Garage_Interior`: Hero 2-car garage, Husky workbench, bikes, telescope,
+         shelving, LG washer/dryer.
+       * `06_Upstairs_Hall_And_Bath`: Hero 2F bridge wrought-iron railings, drum
+         chandelier, 2F hall bath vanity, toilet, chrome bypass glass shower doors.
+       * `07_Master_Suite`: King bed, pillows, nightstands, elliptical, closets,
+         gallery art, Master Bath vanity/frameless shower.
+       * `08_Kid_Bedroom1`: Charcoal anime/gaming room (Jonah's room) — storage-ledge
+         bed with 8 anime figurines, 5-shelf bookcase, plushies, L-desk, PC/PS5, TV.
+       * `09_Kid_Bedroom2`: `"SOFIA BLVD"` room — platform bed, plush dogs, iPhone,
+         9-bulb makeup vanity & pink chair, 6-drawer dresser, door plaque & sketches.
+     - **ALL 76 SURROUNDING NEIGHBOR HOUSES, STREETS & PARKED VEHICLES** live
+       **EXCLUSIVELY** inside Collection `01_Neighborhood_And_Street` (prefixes
+       `N7941_*`, `NRight_*`, `NRear_*`, `NOpp_*`, `NCul_*`, `Tract_*`, shared
+       interior furniture `NBFurn_*`, and `42+` vehicles `NBVeh_*` / street cars).
+  2. **Hero House `7931` Metric Bounds in Blender (`meters`) -> Unreal (`cm` / `UU`)**:
+     - Blender Footprint: `X_b = [0.00, 12.20] m`, `Y_b = [0.00, 14.17] m` (street
+       is at `Y_b = -6.0 .. -18.0 m`; red front double entry doors `DF1` at
+       `(X_b = 4.42, Y_b = 3.70, Z_b = 0.10)`; backyard pool & pergola at
+       `Y_b = 13.20 .. 25.50 m`), `Z_b = 0.00 m` grade (`Z_1F = 0.10 m`, `Z_2F = 2.90 m`,
+       chimney top `6.88 m`).
+     - Unreal Engine Footprint (`1 m = 100 UU`, canonical mapping below):
+       `X_ue = [0, +1220] UU`, `Y_ue = [-1417, 0] UU` (front street at `+Y_ue`,
+       backyard pool at `Y_ue = [-2550, -1320] UU`, front red doors at
+       `(442, -370, 10) UU`), `Z_ue = +10 UU` (1F floor) and `Z_ue = +290 UU` (2F floor).
+
+1.4 Coordinate System & Scale Conversion Contract (`Blender` <-> `glTF` <-> `UE 5.9`)
+-------------------------------------------------------------------------------------
+- **Blender**: Right-handed, Z-up, **`1.0 unit = 1.0 meter`** `(X_b, Y_b, Z_b)`.
+- **Unreal Engine 5.9**: Left-handed, Z-up, **`1.0 UU = 1.0 centimeter` (`1 m = 100 UU`)**
+  `(X_ue, Y_ue, Z_ue)` with `+Z_ue` Up.
+- **Canonical World Transform Mapping (Right-Handed `m` -> Left-Handed `cm`)**:
+  ```
+  Pos_UE_cm = [ +100.0 * X_b,  -100.0 * Y_b,  +100.0 * Z_b ]
+  Dir_UE    = [ +VX_b,         -VY_b,         +VZ_b        ]
+  ```
+- **MANDATORY INTERCHANGE `.GLB` ALIGNMENT VERIFICATION**:
+  Unreal Engine 5.9's built-in **Interchange glTF 2.0 Importer** automatically scales
+  `1.0 m -> 100.0 UU` and converts handedness, but applies a configurable root coordinate
+  basis rotation between glTF Y-up `(X_g = X_b, Y_g = Z_b, Z_g = -Y_b)` and UE Z-up!
+  Immediately after importing `hero_shell.glb` in `./tools/ue_build_world.py`:
+  1. Query `UStaticMesh::GetBoundingBox()` on `hero_shell` in Unreal and compare its
+     min/max corners `(UU)` against `[0..1220, -1417..0, 0..688]`.
+  2. Apply the exact matching constant yaw offset (`0 deg` or `-90 deg`, determined
+     once and verified to `< 0.5 UU` tolerance!) across all `.glb` placements and JSON
+     manifests (`world_layout.json`, `doors_manifest.json`, `props_manifest.json`,
+     `cameras_manifest.json`) so **every door hinge, sliding track, swattable cup,
+     instanced neighbor house, and reference camera aligns with millimeter precision**!
+
+
+================================================================================
+SECTION 2: REAL-TIME PATH TRACING & CYCLES-PARITY GRAPHICS SPECIFICATION
+           (ZERO LIGHTMAPS, ZERO LIGHT PROBES, ZERO BAKING!)
+================================================================================
+
+Do **NOT** configure, unwrap, or bake any Lightmass lightmaps, UV2 channels,
+`LightmassImportanceVolume`, `SphereReflectionCapture`, `BoxReflectionCapture`, or
+voxel lighting approximations! Configure Unreal Engine 5.9 to render **100% dynamic,
+hardware-accelerated real-time path tracing / ray tracing over DirectX 12 (`DXR 1.1`)**
+running across modern NVIDIA Blackwell (RTX 50-series), RTX 40/30-series, AMD RDNA,
+and Intel Arc GPUs.
+
+2.1 Engine Renderer Configuration (`Config/DefaultEngine.ini`)
+--------------------------------------------------------------
+Configure `[/Script/Engine.RendererSettings]` and `[/Script/WindowsTargetPlatform.WindowsTargetSettings]`
+explicitly:
+- **DirectX 12 Ultimate + Shader Model 6 + Hardware Ray Tracing**:
+  * `DefaultGraphicsRHI=DefaultGraphicsRHI_DX12`
+  * `+TargetedShaderFormats=PCD3D_SM6`
+  * `r.RayTracing=True`
+  * `r.PathTracing=True`
+  * `r.SkinCache.CompileShaders=True` & `r.RayTracing.SkinnedMeshes=1` (CRITICAL so
+    all 3 rigged `USkeletalMeshComponent` cats cast & receive accurate path-traced
+    shadows, reflections, and indirect fur bounce!)
+  * `r.RayTracing.InstancedStaticMeshes=1` (ensures all 76 instanced neighbor houses,
+    shared interior furniture, parked vehicles, and lawn grass blades participate in
+    the hardware TLAS/BLAS acceleration structure!)
+- **Completely Disable Legacy Static Lightmaps**:
+  * `r.AllowStaticLighting=False` (strips all static lightmap/shadowmap shader
+    permutations project-wide — zero lightmap memory, zero UV2 generation, faster
+    shader compilation!).
+- **Dual-Mode Real-Time Path Tracing Architecture (Switchable Live via `F5` / Settings)**:
+  Because UE 5.9 supports two complementary zero-bake DXR path-tracing pipelines on
+  exact identical scene geometry/materials, configure **BOTH** cleanly and expose an
+  instant live toggle (`F5` hotkey + Graphics Settings menu):
+
+  1. **MODE 1 — Real-Time Low-SPP Reference Path Tracer + GPU Temporal Denoiser
+     (`VMI_PathTracing` — Primary Blackwell / High-End Showcase Mode)**:
+     - Activates UE 5.9's unbiased Monte Carlo DXR `PathTracer` (`EngineShowFlags.SetPathTracing(true)`)
+       configured for **continuous real-time gameplay** rather than offline progressive
+       stills:
+       * Enable UE 5.9's **`NNEDenoiser`** plugin (DirectML / RDG GPU-accelerated
+         neural spatiotemporal denoiser — vendor-agnostic across NVIDIA, AMD, and
+         Intel GPUs! Do NOT use CPU-bound `OpenImageDenoise` during live 60 FPS
+         motion!):
+         - `r.PathTracing.SamplesPerPixel = 1` (or `2` on Ultra / Blackwell GPUs;
+           configurable `1 / 2 / 4 SPP` slider in settings!)
+         - `r.PathTracing.ProgressDisplay = 0`
+         - `r.PathTracing.Denoiser = 1`
+         - `r.PathTracing.TemporalDenoiser = 1` (retains motion-vector-reprojected
+           history across frames so `1–2 SPP` resolves clean, stable indoor GI in
+           real time without resetting to raw 1-SPP noise every frame!)
+         - `r.PathTracing.MaxBounces = 6` (ample multi-bounce daylight penetration
+           from windows -> walnut LVP floors -> off-white walls -> ceilings/hallways!)
+         - `r.PathTracing.MaxPathIntensity = 15.0` & `r.PathTracing.ApproximateCaustics = 1`
+           (prevents indoor specular fireflies through glass while rendering soft
+           transmissive glass/pool lighting!)
+         - `r.PathTracing.MISMode = 2` (Multiple Importance Sampling + RIS light grid)
+       * Pair with **Temporal Super Resolution (`r.AntiAliasingMethod = 4` [TSR])**
+         at `r.ScreenPercentage = 67` (renders internal `1280x720` -> crisp `1080p`
+         or `1706x960` -> crisp `1440p` at `2.25x` fewer primary rays per frame!).
+       * **Bonus Photo Mode**: When the game is paused (`P` Photo Mode), optionally
+         unlock progressive accumulation (`r.PathTracing.SamplesPerPixel = 256`) so
+         any frame converges to an offline Cycles-grade photograph!
+
+  2. **MODE 2 — Real-Time Spatiotemporal Hardware Path Tracing (`Lumen HWRT Hit-Lighting`
+     + `MegaLights` + `DXR Translucency` + `TSR` — High-FPS 90–160+ FPS Mode)**:
+     - Uses UE 5.9's full triangle-BVH **Hardware Ray Tracing with `Hit Lighting`**
+       (evaluating exact PBR surface shaders at ray hits — zero software SDFs or
+       voxels!), **MegaLights** (stochastic ray-traced direct lighting + spatiotemporal
+       GPU denoiser), and **Ray-Traced Translucency**:
+       * `r.DynamicGlobalIlluminationMethod = 1` (Lumen)
+       * `r.ReflectionMethod = 1` (Lumen)
+       * `r.Lumen.HardwareRayTracing = 1`
+       * `r.Lumen.HardwareRayTracing.LightingMode = 2` (`HitLighting` for BOTH GI &
+         Reflections!)
+       * `r.Lumen.Reflections.MaxBounces = 2`, `r.Lumen.TranslucencyReflections.FrontLayer.Enable = 1`
+       * `r.MegaLights.EnableForProject = True` (stochastic hardware-ray-traced
+         direct shadows & area lighting denoised on GPU)
+       * `r.Shadow.Virtual.Enable = 1` / `r.RayTracing.Shadows = 1`
+       * `r.AntiAliasingMethod = 4` (`TSR`, `r.ScreenPercentage = 75..100`).
+     - Benchmark BOTH Mode 1 and Mode 2 during Phase 3 verification (`render_parity_views`),
+       defaulting startup to Mode 1 if `>= 60 FPS` steady without motion ghosting on
+       moving cats (or Mode 2 as default with `F5` instant switch to Mode 1 if Mode 2
+       delivers superior motion clarity), documenting both in the HUD legend!
+
+2.2 Exact Physical Sun, Sky & AgX/ACES Color Calibration (Cycles Parity!)
+-------------------------------------------------------------------------
+Replicate the exact physical daylighting of `./Models/House/house_replica.blend`
+(`Sun_SoCal_Daylight` + `SoCal_Physical_Sky` — **STRICTLY ZERO indoor artificial
+point/spot/rect helper lights** active in daytime mode!):
+
+1. **Direct Solar Beam (`ADirectionalLight` = `Sun_SoCal_Daylight`)**:
+   - Set `Mobility = EComponentMobility::Movable`, `bCastRayTracedShadows = true`.
+   - Exact Blender solar ray direction: `normalize((+0.8252, +0.1550, -0.5431))`
+     (`32.90 deg` elevation, shining from WSW into front/west/south windows and
+     casting crisp cedar pergola slat shadows across the backyard pool).
+   - Converted to Unreal light ray direction `(VX_b, -VY_b, VZ_b)`:
+     `SunRayDir_UE = FVector(+0.8252f, -0.1550f, -0.5431f).GetSafeNormal()`
+     (`SetActorRotation(SunRayDir_UE.Rotation())`).
+   - `LightSourceAngle = 1.15f` (exact `1.15 deg` solar disc subtended angle —
+     produces true path-traced physical penumbra softening with distance from window
+     muntins and pergola rafters!).
+   - Warm Southern California late-morning sun tint (`~4550K` / `FLinearColor(1.0f, 0.855f, 0.675f)`),
+     physical illuminance `Intensity` calibrated (`~65,000–95,000 lux` alongside sky
+     radiance to preserve the exact **`6.5 : 1` direct-sun-to-sky irradiance ratio**
+     from `house_replica.blend`!).
+2. **Physical Sky Dome (`ASkyLight` + Baked Cycles `environment_sky.exr` / `ASkyAtmosphere`)**:
+   - In `./tools/export_to_unreal.py`, bake `SoCal_Physical_Sky` directly out of
+     `./Models/House/house_replica.blend` to `environment_sky.exr` (`4096x2048` 32-bit float
+     equirectangular HDRI).
+   - Configure `ASkyLight` (`Mobility = Movable`, `SourceType = SLS_SpecifiedCubemap`
+     using `environment_sky` HDRI, `bRealTimeCapture = false`, `CastRayTracedShadow = true`,
+     `SamplesPerPixel = 4`) + sky dome background mesh/shader so the visible sky AND
+     hemisphere sky GI match Blender Cycles' Multiple-Scattering Nishita sky 1:1!
+3. **Architectural Window Glass & Translucent Curtain Parity (CRITICAL FOR PATH TRACING!)**:
+   - **Why naive glass fails in Path Tracers**: If window panes use opaque shadow
+     casting without thin-translucency transmission, all 77 house interiors turn pitch
+     black!
+   - Configure `M_WindowGlass_Clear` (`Window_Glass`, `Shower_ClearGlass`) using
+     Unreal Engine 5.9's **`Thin Translucent`** shading model
+     (`ShadingModel = MSM_ThinTranslucent` + `UMaterialExpressionThinTranslucentMaterialOutput`
+     with `TransmittanceColor = FLinearColor(0.95f, 0.97f, 0.96f)`, `Opacity = 0.06f`,
+     `Roughness = 0.02f`, `Specular = 0.9f`, `IOR = 1.50f`, `r.PathTracing.ApproximateCaustics = 1`,
+     and verify full direct solar + sky GI transmission into rooms!).
+   - Configure `M_Glass_Frosted` (`Glass_Frosted` on bathroom windows) with `MSM_ThinTranslucent`,
+     `Roughness = 0.38f`, `TransmittanceColor = FLinearColor(0.88f, 0.90f, 0.90f)`.
+   - Configure `Bath1_ShowerCurtain_Full` (`curtain_bath1_trees.png` in 1F Bath) with
+     `ShadingModel = MSM_TwoSidedFoliage` (`SubsurfaceColor = BaseColor * 0.65f`) so
+     daylight from window `WL1_Bath1F` glows softly through the shower curtain!
+   - Configure `M_PoolWater` (`Pool_Water`) with `SingleLayerWater` / refractive
+     path-traced water (`Roughness = 0.03f`, subtle normal ripples, teal absorption)
+     reflecting the sun disc & pergola rafters cleanly!
+4. **Physical Eye Adaptation & Post-Processing (`APostProcessVolume` Infinite Unbound)**:
+   - In real life (and in `house_replica.blend`, where outdoor cameras use `EV ~ -0.1`
+     and window-lit indoor rooms use `EV ~ +3.1 to +5.2`), walking from blazing outdoor
+     California sun (`~90,000 lux`) into a purely window-lit room requires physical
+     auto-exposure!
+   - Configure `AutoExposureMethod = AEM_Histogram`, `bExtendDefaultLuminanceRange = true`
+     (EV100 physical camera units!), smooth adaptation `SpeedUp = 2.8f`, `SpeedDown = 2.2f`,
+     clamping `MinEV100` / `MaxEV100` across the indoor-to-outdoor range so indoor rooms
+     look bright, warm, and naturally sunlit while looking out windows preserves crisp
+     backyard/street detail without blowout.
+   - Tune ACES / Filmic tonemapper (`FilmSlope = 0.85`, `FilmToe = 0.55`,
+     `FilmShoulder = 0.28`, `ColorSaturation = 1.04`) to match Cycles' `AgX - Medium
+     High Contrast` smooth highlight roll-off on white window sills & quartz counters!
+
+
+================================================================================
+SECTION 3: AUTOMATED BLENDER -> UNREAL PIPELINE (`./tools/export_to_unreal.py`)
+================================================================================
+
+Do NOT export the raw 69.8M-triangle `./Models/House/house_replica.blend` as one monolithic
+mesh! Build an idempotent headless Blender Python pipeline (`./tools/export_to_unreal.py`)
+paired with an Unreal Editor Python importer/world-assembler (`./tools/ue_build_world.py`)
+that processes `./Models/House/house_replica.blend` into clean, ray-tracing-friendly tiers
+(**NO UV2 unwrapping needed anywhere!**):
+
+1. **Sky HDRI & Cycles Reference Renders**:
+   - Bake `SoCal_Physical_Sky` to `./UnrealCatSim/RawImports/Sky/environment_sky.exr`
+     (`4096x2048` 32-bit float equirectangular EXR, `< 1s`).
+   - Render 5 ground-truth Cycles reference PNGs (`32 spp` + OptiX/OIDN denoiser) from
+     `Cam_01_Ext_Front_House`, `Cam_04_Ext_Backyard_Pool`, `Cam_07_Int_FamilyRoom_To_Kitchen`,
+     `Cam_09_Int_Vaulted_Dining_Living_Stairs`, and `Cam_13_Int_Master_Bedroom` into
+     `./tools/cycles_reference_renders/` + export `cameras_manifest.json` so Phase 3
+     can render matching Unreal Path-Traced views and compare side-by-side!
+2. **Excluded / Replaced 3D Particle Grass (`0` triangles exported from Blender)**:
+   - Strip all Blender `PARTICLE_SYSTEM` grass blade modifiers (`50M+` triangles!) in
+     memory before export, and emit `lawns_manifest.json` (Hero + Neighbor lawn bounds).
+   - In Unreal, scatter curved 3-segment grass tuft clusters via GPU-instanced
+     `UHierarchicalInstancedStaticMeshComponent` (`bEvaluateWorldPositionOffsetInRayTracing = false`
+     or culled ray-tracing distance `3000 UU` for peak path-tracing FPS) with wind
+     sway AND a real-time **Material Parameter Collection (`MPC_CatWorld`)** bending
+     grass blades under the player & AI cats' paws!
+3. **Hero House `7931` Static Architecture & Climbable Furniture (`hero_*.glb`)**:
+   - Export `hero_shell.glb`, `hero_glass.glb` (all glass/water separated cleanly),
+     and per-zone static climbable furniture (`hero_furniture_downstairs.glb`,
+     `hero_furniture_garage_upstairs.glb`, `hero_yard_structures.glb`), batching static
+     structural sub-meshes sensibly by zone so actor count stays clean (`< 600` static
+     actors in Hero House).
+   - **Cat-Climbable Precision Collision Rule (`CTF_UseComplexAsSimple`)**:
+     * On ALL static non-moving Hero architecture, stairs, railings, window sills,
+       counters, tables, chairs, sofas, beds, open bookshelves, and all **3 Cat Trees**
+       (`Office_Cat_*` with hollow cubby condo, Family Room slider cat tree, and 3-pod
+       woven rattan cat tower), set `UBodySetup::CollisionTraceFlag = ECollisionTraceFlag::CTF_UseComplexAsSimple`!
+     * Why `CTF_UseComplexAsSimple` in Chaos Physics is ideal here: Static trimesh
+       BVH queries in Chaos cost microseconds while giving **100% millimeter-accurate
+       concave geometry** — a crouched cat (`C`) can walk right underneath tables,
+       dining chairs, sofas, and bed frames, crawl inside hollow cat-tree condos,
+       climb every open U-turn stair tread, and balance along the `6 cm`-wide 2F
+       wrought-iron overlook handrail with ZERO invisible convex-hull blockers!
+4. **Universal Interactive Doors & Gates (`doors/*.glb` + `doors_manifest.json`)**:
+   - Extract movable door slabs/leaves/panels out of static shells, recenter each
+     door's local pivot directly onto its **physical hinge axis** (`HINGED`) or
+     **closed track origin** (`SLIDING`), keeping attached hardware/decorations merged
+     into the moving door mesh!
+   - MUST include all Hero House `7931` doors & gates:
+     * **Hinged Exterior & Yard Gate**:
+       - `DF1` Front Double Red Entry Doors (`X_b=3.72` & `5.12`, `Y_b=3.70`, starts closed `0 deg`, swings inward).
+       - `GarageSideDoor` / `DR1` East Garage Pedestrian Door (`X_b=12.16`, starts closed).
+       - `SideGate_*` East Honey-Cedar Z-Brace Side Gate (`X_b=12.255`, `Y_b=4.75`, starts closed — connects front driveway & backyard!).
+     * **Hinged Interior Doors**:
+       - `Door_1F_Office` (starts open `-82 deg`), `Door_1F_JackJill` (starts **CLOSED** `0 deg` between Office & 1F Bath!), `Door_1F_Bath` (`+84 deg`), `Door_1F_GarageFire` (`+82 deg`), `Door_1F_CoatLouver` (starts **CLOSED** `0 deg` — keep `CoatDoor_NBA_Backboard/Rim/Net` mini basketball hoop attached!), `Door_2F_Kid2_Sofia` (`-80 deg` — keep `"SOFIA BLVD"` plaque & sketches attached!), `Door_2F_Kid1_Jonah` (`+78 deg`), `Door_2F_HallBath` (`-85 deg`), `Door_2F_MasterDouble` (double leaves, `82 deg`), `Door_2F_MasterBath` (`+74 deg`).
+     * **Sliding Glass, Shower & Closet Doors**:
+       - `DB1_PatioSlider` active right glass panel (`Y_b=13.10`, slides `112 UU` to open Family Room <-> Backyard Pool Patio!).
+       - `HallBath_GlassPane_0/1` chrome bypass shower sliders & Master/Kid closet sliders.
+       - Bonus heavy motorized door: `DF2_*` 16'x7' Overhead Garage Door (rolls open if swiped at bottom panel or garage wall button!).
+5. **Swattable Chaos Physics Props (`props/*.glb` + `props_manifest.json`)**:
+   - Extract `120–250` loose household props (`max_dim <= 0.65m`), combining multi-part
+     rigid props (e.g. anime figure + stand base, bowl + spoon, soap bottle + pump)
+     into single centered-origin meshes with **clean `Simple` Chaos collision**
+     (`FKBoxElem` / auto-generated `FKConvexElem` hulls — NEVER `ComplexAsSimple` on
+     simulating rigid bodies!):
+     * **Kitchen & Nook**: Ribbed teal glasses, clear glasses, `Kit_PenWhiteBowl` + spoon, tissue box, napkin holder, `Kit_SnapwareGlass`, `Kit_PastaTub`, olive oil/pepper mill/spice shakers, mugs, fruit, pet bowls.
+     * **Family, Living & Office**: Throw pillows (`*Pillow*`), `Coffee_Remote_Blk/Wht`, hourglass, decimated loose books (`< 1,500` tris), woven shelf baskets, mice, mugs, studio headphones.
+     * **Kid Bedroom 1 (Jonah's Room)**: All 8 headboard-ledge anime figurines (`Kid1_LedgeFig*`), shelf figurines, collector boxes, `Kid1_LegoWalker`, Morty/Pochita/Blahaj/Monkey plushies, manga stacks, controllers.
+     * **Kid Bedroom 2 (Sofia's Room)**: Plush dogs, throw pillows, iPhone, makeup vanity bottles/props.
+     * **Master Suite & 3 Bathrooms**: Throw pillows, nightstand books, `MasterBath_OliveGingerJar`, `MasterBath_SkullJar`, `MasterBath_Speaker`, soap dispensers, toothpaste, flat iron, lotion, toothbrush cup, purple shampoo bottles.
+     * **Backyard Patio**: Outdoor bar cups/plates/bottles, pergola throw pillows.
+6. **Hardware-Instanced 76 Neighbor Houses, Furniture & Vehicle Fleet (`instances/` + `world_layout.json`)**:
+   - Deduplicate shared Blender `Mesh` datablocks so each of the `19` `NBFurn_*`
+     neighbor interior furniture kits, `10` vehicle classes (`LOD0` decimated to
+     `<= 25,000` tris!), trees/palms/shrubs, and tract house shells exports **ONCE**
+     and spawns in Unreal via **`UInstancedStaticMeshComponent`** (`NumCustomDataFloats = 3`
+     driving the `16` automotive `MSM_ClearCoat` body paint colors per parked car instance!).
+   - Because UE 5.9 ray-traces `UInstancedStaticMeshComponent` instances against a
+     single shared BLAS in VRAM, all 76 window-lit furnished neighbor houses and
+     42+ street/driveway vehicles render in full real-time path tracing with minimal
+     VRAM footprint!
+
+
+================================================================================
+SECTION 4: PRE-BUILT RESIDENT HOUSE CATS ("CHEEZIT", "OREO", "TOKOYAMI"),
+           C++ ANIMATION/IK ARCHITECTURE & 3D CHARACTER SELECTION SCREEN
+================================================================================
+
+Three real cats live in House 7931: **"Cheezit"**, **"Oreo"**, and **"Tokoyami"**.
+All three are **already custom-sculpted, 2K PBR fur/iris textured, rigged to an
+identical 31-bone skeleton, and animated with 27 clips** inside:
+- `./Models/Cats/cheezit.glb` (`8.72 MB`)
+- `./Models/Cats/oreo.glb` (`7.42 MB`)
+- `./Models/Cats/tokoyami.glb` (`5.55 MB`)
+
+Import all 3 directly into `/Game/Characters/Cats/{Cheezit,Oreo,Tokoyami}/` via
+Unreal's **Interchange glTF 2.0 Importer** (`bImportMeshes = true`,
+`bImportSkeletalMeshes = true`, `bImportAnimations = true`, `bImportMaterials = true`;
+share or retarget cleanly across the identical 31-bone `USkeleton`!). Do **NOT**
+stub or overwrite these models — wrap them cleanly behind `UCatProfileDataAsset` so
+higher-poly meshes or UE Groom fur assets can also be swapped in later with zero C++
+gameplay changes!
+
+4.1 Exact `.glb` Structure, Metric Dimensions & Material Setup in UE 5.9
+------------------------------------------------------------------------
+- **Mesh & Skeleton inside each `.glb`**:
+  * Root Skin / Skeleton: `GeneralSkeleton` (**31 bones** — identical bone names and
+    hierarchy across all 3 cats!)
+  * Skinned Mesh: `CatMesh_cheezit`, `CatMesh_oreo`, `CatMesh_tokoyami` (`13,313`
+    verts, `50,688` tris, **3 material slots**):
+    - **Slot `0` (`Mat_Coat_<cat>`)**: `2048x2048` seamless PBR fur coat (`BaseColor`
+      + `Roughness` + tangent `Normal`). Enhance in Unreal Material graph with subtle
+      `ShadingModel = MSM_Cloth` / `FuzzColor` velvet rim scatter on Cheezit & Oreo,
+      and **preserve low dielectric `Specular = 0.12` (`Roughness ≈ 0.56`) on
+      `Mat_Coat_tokoyami`** so Tokoyami's coat renders as rich, deep velvety jet-black
+      contrasting his bright snowy-white chin patch!
+    - **Slot `1` (`Mat_Eye_<cat>`)**: `1024x1024` feline iris + vertical slit pupil
+      (`ShadingModel = MSM_ClearCoat`, `Roughness = 0.08`, `ClearCoat = 0.35`,
+      `ClearCoatRoughness = 0.03`: golden-amber on **Cheezit**, warm khaki-ochre/hazel
+      on **Oreo**, pale champagne-chartreuse on **Tokoyami**).
+    - **Slot `2` (`Mat_Whisker_<cat>`)**: 3D curved cheek & brow whiskers skinned to
+      `Head` (white on Cheezit & Oreo; dark charcoal-black on Tokoyami).
+- **Dimensions & Orientation Verification in Unreal (`UU = cm`)**:
+  * Standing shoulder height `~25–26 UU`, ear-tip height `33.6 UU` (`Cheezit`),
+    `34.1 UU` (`Oreo`), `35.4 UU` (`Tokoyami`), nose-to-tail length `~60–62 UU`,
+    all 4 paws grounded at local `Z = 0.0 UU`!
+  * In glTF space, the cat faces `-Z_gltf` (`+Y_gltf` up). In `ACatCharacter::BeginPlay`
+    / construction, verify programmatically that `(Mesh->GetBoneLocation("Head") - Mesh->GetBoneLocation("Pelvis")) | GetActorForwardVector() > 0`,
+    setting `Mesh->SetRelativeRotation(FRotator(0.f, RequiredYawOffset, 0.f))` and
+    `Mesh->SetRelativeLocation(FVector(0.f, 0.f, -CapsuleHalfHeight))` so the cat's
+    paws rest flush on the floor and the cat ALWAYS faces `GetActorForwardVector()`!
+  * **Collision Capsule / Box**: Standing `UCapsuleComponent` `Radius = 10.0f UU`,
+    `HalfHeight = 13.0f UU` (crouching `C` mode smoothly shrinks `HalfHeight` to
+    `8.0f UU` [= `16 cm` total clearance] so the cat walks smoothly underneath `18–25 cm`
+    sofas, beds, coffee tables, and side gates!).
+
+4.2 Exact 31-Bone Hierarchy in `GeneralSkeleton`
+------------------------------------------------
+- **Core & Head (10 bones)**:
+  `Root` -> `Pelvis` -> `Spine_01` -> `Spine_02` -> `Chest` -> `Neck` -> `Head`
+  -> (`Jaw`, `Ear_L`, `Ear_R`)
+  *(All locomotion animations are **in-place** horizontally `(X=0, Y=0)` with vertical
+  ground-clamping on `Pelvis`, so `UCharacterMovementComponent` drives horizontal
+  world velocity cleanly with zero root-motion double-translation!)*
+- **Articulated Tail (5 bones)**:
+  `Pelvis` -> `Tail_01` -> `Tail_02` -> `Tail_03` -> `Tail_04` -> `Tail_05`
+- **Front Limbs (8 bones)**:
+  `Chest` -> `Scapula_L` -> `UpperArm_L` -> `Forearm_L` -> `Paw_L` (and `_R`)
+- **Hind Digitigrade Limbs (8 bones)**:
+  `Pelvis` -> `Thigh_L` -> `Shin_L` -> `Hock_L` -> `HindPaw_L` (and `_R`)
+
+4.3 Exact 27 Embedded `UAnimSequence` Clips & C++ `UCatAnimInstance`
+--------------------------------------------------------------------
+Each `.glb` imports **27 named `UAnimSequence` assets** (note Interchange names them
+`<ClipName>` or `<Cat>_<ClipName>` — match by suffix cleanly in C++!):
+
+1. **Idles & Postures**:
+   - `Idle_Stand` (`1.60s`, **LOOP**) — Breathing, ear twitches, lazy tail sway.
+   - `Idle_Sit` (`1.60s`, **LOOP**) — Grounded upright sitting pose (used on the
+     **3D Character Selection Screen** and idle sit-downs!).
+   - `Idle_Loaf` (`1.60s`, **LOOP**) — Tucked cat-loaf resting posture.
+   - `Stretch_BackArch` (`1.33s`, **ONE-SHOT**) — Full feline stretch.
+2. **Locomotion (In-Place)**:
+   - `Walk` (`0.97s`, **LOOP**, `~120 UU/s`)
+   - `Trot` (`0.64s`, **LOOP**, `~280 UU/s`)
+   - `Gallop_Run` (`0.48s`, **LOOP**, `~560 UU/s`)
+   - `Crouch_Idle` (`1.28s`, **LOOP**) & `Crouch_Stalk` (`0.97s`, **LOOP**, `~75 UU/s`)
+3. **Universal Jump & Ledge Mantle**:
+   - `Jump_Anticipation` (`0.27s`, **ONE-SHOT**), `Jump_Takeoff` (`0.37s`, **ONE-SHOT**),
+     `Jump_Apex_Glide` (`0.64s`, **LOOP**), `Jump_Land_Absorb` (`0.43s`, **ONE-SHOT**),
+     `Ledge_Mantle_Pullup` (`0.64s`, **ONE-SHOT**).
+4. **Universal Paw Swipe ("Use" — `Left-Click`)**:
+   - `Swipe_Left_Paw` (`0.48s`, **ONE-SHOT**) & `Swipe_Right_Paw` (`0.48s`, **ONE-SHOT**).
+5. **Social Interactions**:
+   - `Sniff_Forward` (`0.97s`, **ONE-SHOT**), `Head_Bonk_Rub` (`1.12s`, **ONE-SHOT**),
+     `Cuddle_Curl_Together` (`1.60s`, **LOOP**).
+6. **GTA-Style Cat Fight Moves**:
+   - `Fight_Arch_Hiss` (`0.97s`, **LOOP**), `Fight_Swipe_Combo_LR` (`0.64s`, **LOOP**),
+     `Fight_Lunge_Pounce` (`0.53s`, **ONE-SHOT**), `Fight_Dodge_Hop` (`0.43s`, **ONE-SHOT**),
+     `Fight_Tumble_Knockdown` (`0.75s`, **ONE-SHOT**).
+7. **Signature Dancing Animations (Character Select Hover & In-Game Easter Eggs)**:
+   - `Dance_01_Bipedal_Groove` (`1.28s`, **LOOP**) — **Cheezit's** signature hover dance!
+   - `Dance_02_Catwalk_Shuffle` (`1.28s`, **LOOP**) — **Oreo's** signature hover dance!
+   - `Dance_03_Headspin_Breakdance` (`1.28s`, **LOOP**) — **Tokoyami's** signature hover dance!
+
+**Pure C++ Animation & 4-Paw IK Implementation (`UCatAnimInstance` / `FAnimNode_Base`)**:
+- Implement a clean C++ `UCatAnimInstance` (or custom C++ `FAnimNode`pose evaluator)
+  that evaluates inertial/cross-faded `UAnimSequence` poses (`FAnimationPoseData` via
+  `UAnimSequence::GetAnimationPose`), layers upper-body `Swipe_Left_Paw` / `Swipe_Right_Paw`
+  additive/masked bone rotations across `Chest..Paw_L/R` while moving, pitches
+  `Pelvis`/`Chest` seamlessly onto stairs & sloped roofs via 4 vertical paw line
+  traces (`ECC_Visibility`), and banks the spine subtly with yaw turn rate!
+
+4.4 Startup Live 3D Character Selection Screen (`UCatSelectionSubsystem` + `UCatSelectionWidget`)
+-------------------------------------------------------------------------------------------------
+When `/Game/Maps/MainHouse7931` launches, BEFORE entering free-roam control, stage a
+live, path-traced **3D Character Selection Screen** right inside the sunlit Hero
+House (`7931` Family/Living Room rug bathed in window sunbeams):
+1. **Live 3D Lineup**:
+   - Place the 3 `ACatCharacter` actors side-by-side (`~65 UU` apart: **Cheezit** left,
+     **Oreo** center, **Tokoyami** right) facing a cinematic `ACineCameraActor`
+     (`35mm–50mm` prime lens, cat-eye height, subtle shallow DOF) with clean C++
+     UMG/Slate nameplates (`"CHEEZIT"`, `"OREO"`, `"TOKOYAMI"`) and header
+     (`"CAT SIMULATOR — SELECT YOUR CAT"`).
+2. **Sitting Default -> Hover / Keyboard Focus Triggers Dancing!**:
+   - All unselected cats play **`Idle_Sit`** cleanly.
+   - **Mouse Hover OR Keyboard Navigation**:
+     * Moving the mouse cursor (`bShowMouseCursor = true`) over a cat's 3D mesh/capsule
+       (`GetHitResultUnderCursor`) OR over its UI nameplate focuses that cat.
+     * Pressing `A` / `D`, `Left` / `Right`, `Tab`, or `1` / `2` / `3` moves focus
+       via keyboard.
+   - **Instant Signature Dance on Focus**:
+     * Focused cat immediately cross-fades (`0.18s`) from `Idle_Sit` into its signature
+       **`Dance_*` animation** accompanied by an upbeat MetaSound groove!
+     * Unfocused cats cross-fade (`0.25s`) smoothly back into **`Idle_Sit`**.
+3. **Confirm Selection & Seamless GTA V-Style Camera Blend**:
+   - Confirming via **`Left Mouse Click`** OR pressing **`Enter`** plays an excited
+     meow/chirp, hides the selection UI, locks mouse look (`FInputModeGameOnly`),
+     and smoothly blends view (`SetViewTargetWithBlend(..., 0.85f, VTBlend_Cubic)`)
+     directly into the chosen cat's 3rd-person `USpringArmComponent` camera!
+   - **Selected Cat** is possessed by `ACatPlayerController`, while **the other 2
+     unselected cats** immediately stand up and are possessed by `ACatAIController`
+     as live autonomous housemates roaming House `7931`! (Also include `"Switch Cat"`
+     in the `Esc` Pause Menu.)
+
+
+================================================================================
+SECTION 5: AAA C++20 CONTROLS, CAMERA, BALLISTIC JUMPING, DOORS & PROPS
+================================================================================
+
+5.1 Enhanced Input PC Keyboard & Mouse Controls (`ACatPlayerController`)
+------------------------------------------------------------------------
+Build `UInputMappingContext` + `UInputAction`s programmatically in C++ (or clean
+DataAssets) for exact plug-and-play keyboard+mouse response:
+- `W / A / S / D`: Camera-relative 360-degree movement (`bOrientRotationToMovement = true`,
+  `RotationRate = 720 deg/s`; default `Trot` at `280 UU/s`, smooth acceleration/braking).
+- `Left Shift` (Hold): Sprint / Gallop (`560 UU/s`, subtle `+6 deg` camera FOV boost).
+- `Mouse X / Y`: Unclamped 360° orbit yaw, `-65 deg` to `+75 deg` pitch look.
+- `Left Mouse Button` (`LMB`): **Universal "Use" / Paw Swipe** (swats Chaos physics
+  props, unlatches & opens ANY closed hinged or sliding door, initiates/strikes in
+  GTA-style cat brawls, and activates house Easter eggs!).
+- `Spacebar`: **Universal Surface Jump / Ballistic Perch / Ledge Mantle**!
+- `C`: Toggle (or hold) **Cat Crouch / Stalk** (`75 UU/s`, shrinks capsule to `8 UU`
+  half-height so the cat slips under beds, sofas, tables, and chairs!).
+- Secondary flavor hotkeys (shown in toggleable `F1` minimal HUD legend):
+  * `E`: Friendly Cat Social Action (`Sniff` -> `Head-Bonk` -> `Cuddle` / `Play Tag`)
+  * `V`: Cycle **Cat Dance Party** (`Dance 1 / Dance 2 / Dance 3 / Off`) anywhere!
+  * `F5`: Toggle between Real-Time Path Tracer Mode 1 & Mode 2 (`P` = Photo Mode).
+
+5.2 Anti-Jerk 3rd-Person Cat Camera (`USpringArmComponent` + `UCameraComponent`)
+--------------------------------------------------------------------------------
+- Target socket offset `Z = +24 UU` (`+15 UU` when crouched), `TargetArmLength = 145 UU`
+  indoors (smoothly relaxing to `210 UU` outdoors and widening `+45 UU` during active
+  cat brawls), `bEnableCameraLag = true` (`CameraLagSpeed = 14.f`), `FOV = 68 deg`.
+- **Anti-Jerk Collision Channel Rule (CRITICAL)**:
+  Create dedicated custom collision channels or set `ProbeChannel = ECC_Camera` such
+  that **static architecture & doors block `ECC_Camera`**, whereas **`ACatCharacter`
+  pawns AND all `ASwattableProp` dynamic physics props IGNORE `ECC_Camera`
+  (`ECR_Ignore`)**! Batting a cup or brawling with another cat must NEVER snap the
+  camera forward!
+- Enable `MaxStepHeight = 23.0f UU` and `WalkableFloorAngle = 50.0f` on
+  `UCharacterMovementComponent` so trotting/sprinting up and down the U-turn staircase
+  is 100% butter-smooth!
+
+5.3 Universal Surface Jumping & Ballistic Perch Solver (`UCatJumpComponent` in C++)
+-----------------------------------------------------------------------------------
+The player cat MUST be able to jump onto **ANY** furniture, countertop, windowsill,
+chair seat -> dining table, cat-tree condo/platform, bookshelf, headboard anime ledge,
+bathroom vanity, car hood/roof, CMU wall, pergola beam, or roof!
+1. **Continuous Perch Scanning**:
+   - Sweep a fan of downward capsule/sphere probes in the camera aim cone (`+-22 deg`
+     yaw, horizontal reach up to `260 UU`, vertical gain from `-150 UU` up to `+215 UU`).
+   - Accept walkable perches with `ImpactNormal.Z >= 0.68f` and `>= 22 UU` overhead
+     clearance (displaying a tiny, tasteful translucent landing ring decal/widget when
+     aiming at an elevated perch or holding `Spacebar`).
+2. **Exact Parabolic Launch Velocity (`UGameplayStatics::SuggestProjectileVelocity_CustomArc` / Exact Analytic Solver)**:
+   - Choose apex height $Z_{\text{apex}} = \max(Z_0, Z_t) + H_{\text{clear}}$
+     ($H_{\text{clear}} \in [18, 42]\text{ UU}$, verified clear of counter lips via
+     `SweepSingleByChannel`), and launch via exact ballistic initial velocity under
+     gravity $g = 1600\,\text{UU/s}^2$:
+     $$v_{z0} = \sqrt{2 g (Z_{\text{apex}} - Z_0)}, \quad
+       t_{\text{total}} = \frac{v_{z0}}{g} + \sqrt{\frac{2(Z_{\text{apex}} - Z_t)}{g}}, \quad
+       \mathbf{v}_{xy0} = \frac{\mathbf{P}_{t,xy} - \mathbf{P}_{0,xy}}{t_{\text{total}}}$$
+   - If no elevated perch is targeted, perform a responsive free athletic leap
+     (`JumpZVelocity = 370 UU/s`, or forward lunge pounce from crouch).
+3. **Automatic Front-Paw Ledge Mantle & Zero Fall Damage**:
+   - Airborne forward chest trace detects ledges `<= 35 UU` above paws and smoothly
+     interpolates a `0.25s` `Ledge_Mantle_Pullup` onto the surface!
+   - Jumping down from 2F overlook railings (`290 UU`) or roofs (`612 UU`) plays
+     mid-air feline righting pose + cushioned `Jump_Land_Absorb` with **zero fall damage**.
+
+5.4 Universal Paw-Swipe (`LMB`), Chaos `ASwattableProp` & `AInteractableDoor`
+-----------------------------------------------------------------------------
+1. **Paw-Swipe Hit Sweep (`UCatPawSwipeComponent`)**:
+   - Alternates `Swipe_Left_Paw` / `Swipe_Right_Paw` and sweeps a `48 UU` front sphere/
+     box cone + center-aim short ray at `t = 0.07s`:
+     * **Priority 1 — `AInteractableDoor`**: Any cat paw-swipe unlatches & smoothly
+       swings open ANY hinged door (`~85 deg` over `0.55s` cubic/spring ease away from
+       the cat — even if initially closed like `DF1`, `Door_1F_JackJill`,
+       `Door_1F_CoatLouver`, or `SideGate`!) or slides open ANY sliding door
+       (`DB1_PatioSlider` `112 UU` travel, shower/closet sliders, or motorized `DF2`
+       garage door!). Swiping an open door bats it shut/further open.
+     * **Priority 2 — `AEasterEggTrigger`**: Starts musical/TV cat dance parties or
+       toggles the downstairs **Roborock Robot Vacuum** into autonomous floor-roaming
+       mode so cats can jump on top and ride it!
+     * **Priority 3 — `ACatCharacter` (Housemate)**: Starts a GTA-style cat fight or
+       lands a combo strike!
+     * **Priority 4 — Multi-Hit `ASwattableProp` (Chaos Rigid Bodies)**: Can sweep
+       multiple glasses, remotes, pillows, or anime figurines off a counter/ledge in
+       one glorious swipe!
+2. **Chaos Physics Calibration on `ASwattableProp`**:
+   - `SetSimulatePhysics(true)`, `bStartAwake = false` (sleeps at `0.0 ms` CPU until
+     touched!), `SetUseCCD(true)` (prevents fast-batted cups from tunneling through
+     `3 UU` quartz counters or `16 UU` walls!), `SetNotifyRigidBodyCollision(true)`
+     (drives velocity-scaled MetaSound clinks/thumps!).
+   - Apply realistic category masses (`0.12 kg` figurines/remotes, `0.22 kg` glasses/
+     bowls, `0.35 kg` plush pillows, `0.80 kg` books/baskets) and upward-arcing cat-
+     swat impulse (`AddImpulseAtLocation`) so objects tip, skitter, roll, and tumble!
+
+
+================================================================================
+SECTION 6: HOUSEMATE AI, SOCIAL INTERACTIONS, GTA CAT BRAWLS & EASTER EGGS
+================================================================================
+
+6.1 Resident Housemate AI & 3D Furniture Jump Navigation (`ACatAIController`)
+-----------------------------------------------------------------------------
+Strictly **3 cats** live in House `7931`: **Cheezit**, **Oreo**, and **Tokoyami**.
+Whichever 2 cats were NOT chosen by the player on the Character Selection Screen
+roam House `7931` and its yards autonomously as live AI housemates:
+- **Cheezit**: Chill sunbeam/couch lounger & heavyweight brawler (favors Family Room
+  sectional/rug, patio slider cat tree, Master bed, backyard pergola couches).
+- **Oreo**: Energetic counter-cruiser & zoomies instigator (favors Kitchen walnut
+  floor & waterfall peninsula, 3-pod rattan cat tower, dining table, stairs/2F bridge).
+- **Tokoyami**: Agile high-perch climber & scrappy fighter (favors Kitchen quartz
+  peninsula top, Office cat tree, 2F overlook rail, Jonah's anime room shelves/ledge).
+
+Configure `ANavMeshBoundsVolume` (`AgentRadius = 12 UU`, `AgentHeight = 28 UU`,
+`AgentStepHeight = 23 UU`) across Hero House + Yards, and automatically generate
+bidirectional **`UNavLinkCustomComponent` Ballistic Jump Links** connecting floors,
+chairs, sofas, beds, counters, dining table, and cat trees so AI housemates leap onto
+elevated furniture using the exact same parabolic `UCatJumpComponent` solver!
+
+6.2 Peaceful Social Interactions (`E` Key / Calm Proximity)
+-----------------------------------------------------------
+- **Nose-to-Nose Smelling (`Sniff_Forward`)**: Orient heads via look-at, play sniff +
+  soft chirp MetaSound, increasing pairwise `Affinity`.
+- **Head-Bonk & Cuddling (`Head_Bonk_Rub` -> `Cuddle_Curl_Together`)**: Both cats
+  curl up side-by-side purring (`MS_Cat_Purr`) until the player moves `WASD`.
+- **Playful Chasing ("Zoomies" Tag)**: Friendly tap/chirp initiates high-speed tag up
+  stairs and across couches, swapping chaser/runner roles when tagged!
+
+6.3 Full GTA-Style Cat Fights (`UCatCombatComponent`)
+-----------------------------------------------------
+Paw-swiping (`LMB`) a housemate ignites a full slapstick-real **GTA-Style Cat Brawl**:
+1. **Standoff -> Brawl & 3rd-Cat Housemate Reaction**:
+   - `1.0s` arched-spine sideways crab-walk (`Fight_Arch_Hiss`) with menacing hiss/yowl ->
+     active brawl! If the 3rd housemate cat is within `1000 UU`, it sprints over to
+     either **leap into a chaotic 3-cat free-for-all** OR jump onto a nearby counter/
+     sofa back to watch with wide eyes!
+2. **Combat Moves, Niagara Fur Tufts & Knockout**:
+   - Contextual minimal Composure bar (visible only during active combat; non-lethal).
+   - Rapid `LMB` combos (`Fight_Swipe_Combo_LR`) spawn coat-colored **Niagara** fur-tuft
+     bursts + knockback + comic-real cat-bap & yowl MetaSounds!
+   - Charged crouch-pounce (`C` + `Spacebar` / `Shift` + `LMB`) triggers a rolling
+     **Cat Tornado Tussle** (`0.9s` dust & fur cloud scattering nearby Chaos props!).
+   - Lateral dodge hops (`A/D/S` + `Spacebar`, `Fight_Dodge_Hop`).
+   - Depleting composure triggers `Fight_Tumble_Knockdown` -> defeated yowl -> `1.25x`
+     sprint flee (`STATE_FLEE`) vaulting over furniture into another room!
+
+6.4 Dancing Easter Eggs (`V` Key + House Object Swipes)
+-------------------------------------------------------
+1. **`V` Key**: Cycles player cat through `Dance_01_Bipedal_Groove`,
+   `Dance_02_Catwalk_Shuffle`, and `Dance_03_Headspin_Breakdance`; friendly housemates
+   within `350 UU` watch curiously for `1.5s` then **join in synchronized dancing**!
+2. **Environmental House Triggers** (swiping specific Hero House objects):
+   - **Front Office Acoustic Guitar / PreSonus Studio Desk** -> Funky studio groove +
+     monitor glow + `Dance_01_Bipedal_Groove`!
+   - **Family Room 65" TV (`Family_TV_65in`) / Retro SNES** -> Animated disco/chiptune
+     TV screen material + `Dance_02_Catwalk_Shuffle`!
+   - **Master Bath Speaker (`MasterBath_Speaker`) / Jonah's PS5 (`Kid1_PS5_Core`)** ->
+     Electronic breakbeat + `Dance_03_Headspin_Breakdance`!
+
+
+================================================================================
+SECTION 7: UNREAL ENGINE 5.9 METASOUNDS & 3D SPATIAL/OCCLUDED AUDIO DESIGN
+================================================================================
+
+Use Unreal Engine 5.9's **MetaSounds (`MetasoundEngine`)** + spatial audio engine to
+deliver rich, reactive AAA sound design with **zero external `.wav` file dependencies**
+(build procedural/modal DSP `UMetaSoundSource` graphs via UE Python/C++ builder APIs
+or C++ `ISoundGenerator` backed by MetaSound routing & submixes):
+
+1. **Feline Vocalization Synthesis**:
+   - **Purr**: Continuous respiratory-modulated (`25 Hz` rumble + `150–380 Hz` chest
+     resonance) loop scaling smoothly with cuddle proximity.
+   - **Meow, Chirp/Trill (`"mrrp!"`), Hiss & Combat Yowl**: Formant-filtered vocal
+     envelopes + breath noise customized per cat (**Cheezit** warm mellow pitch,
+     **Oreo** bright playful trill, **Tokoyami** crisp expressive tenor).
+2. **PhysicalMaterial-Driven Paw Footsteps & Landings**:
+   - Assign `UPhysicalMaterial`s (`PM_WoodLVP`, `PM_Tile`, `PM_Quartz`, `PM_RugPlush`,
+     `PM_LawnGrass`, `PM_Concrete`) so every paw step, sprint gallop, and jump landing
+     triggers surface-authentic soft pad + claw-tick transients!
+3. **Chaos Physics Impact & Door Foley**:
+   - Velocity- and mass-scaled modal impact synthesis on `ASwattableProp::OnComponentHit`:
+     crystalline multi-partial glass/ceramic clinks & rolling clatter for cups/bowls,
+     crisp plastic snaps for remotes/figurines, damped thumps for pillows, brass latch
+     clicks & hinges on hinged doors, smooth roller-track glides on `DB1_PatioSlider`!
+4. **Beat-Synced Procedural Music Loops**:
+   - Distinct multi-voice MetaSound / DSP grooves for the Character Selection hover
+     dance and each of the 3 environmental Easter eggs!
+5. **Ray-Cast 3D Audio Occlusion & Room Acoustics (`AAudioVolume` + Reverb Submix)**:
+   - Enable `bEnableOcclusion = true` (`OcclusionTraceChannel = ECC_Visibility`) on
+     `USoundAttenuation` so cats meowing, fighting, or knocking cups off counters in
+     other rooms sound naturally muffled through closed doors/walls and open up
+     instantly when you swipe the door open!
+   - Place `AAudioVolume` reverb zones (bright tile reflections in bathrooms, warm
+     spacious 2-story reverb in the vaulted Living/Dining/Stairwell, damped plush
+     bedrooms, and subtle outdoor California breeze + distant birdsong in the yards!).
+
+
+================================================================================
+SECTION 8: PORTABLE REPOSITORY & C++20 PROJECT STRUCTURE
+================================================================================
+
+Keep `./Models/` (`./Models/Cats/` and `./Models/House/`) completely untouched and
+generate the following clean hierarchy inside `./` (`CatSimulator/`):
+
+```
+./                                              # Top-level `CatSimulator` working folder
+├── Models/                                     # EXISTING (READ-ONLY): Input 3D models & master Blender scene
+│   ├── Cats/                                   # Pre-built 31-bone, 27-anim cat GLBs
+│   │   ├── cheezit.glb
+│   │   ├── oreo.glb
+│   │   └── tokoyami.glb
+│   └── House/                                  # Master 77-house architectural model (794 packed textures)
+│       └── house_replica.blend
+├── build_project.bat                           # NEW: Discovers UE 5.9 & compiles C++20 `CatSimulatorEditor` via UBT
+├── run_game.bat                                # NEW: Launches `/Game/Maps/MainHouse7931 -game -dx12` at 60+ FPS
+├── tools/                                      # NEW: Automated Blender extraction & UE Editor Python world builders
+│   ├── export_to_unreal.py                     # Headless Blender -> modular GLBs + sky EXR + manifests (ZERO UV2/lightmaps!)
+│   ├── ue_build_world.py                       # Unreal Editor Python -> Interchange imports, ThinTranslucent/PBR mats, MainHouse7931 level
+│   └── cycles_reference_renders/               # Ground-truth Cycles PNGs rendered from `./Models/House/house_replica.blend`
+└── UnrealCatSim/                               # NEW: Unreal Engine 5.9.0 C++20 Project
+    ├── CatSimulator.uproject                   # Enables DX12, RayTracing, PathTracing, EnhancedInput, Metasound, NNEDenoiser, Interchange
+    ├── Config/
+    │   ├── DefaultEngine.ini                   # DX12 SM6, `r.AllowStaticLighting=False`, PathTracer + NNEDenoiser + HWRT HitLighting + TSR
+    │   ├── DefaultInput.ini
+    │   └── DefaultGame.ini
+    ├── Source/
+    │   ├── CatSimulator.Target.cs
+    │   ├── CatSimulatorEditor.Target.cs
+    │   └── CatSimulator/
+    │       ├── CatSimulator.Build.cs
+    │       ├── Public/ & Private/
+    │       │   ├── Core/                       # CatGameMode, CatGameInstanceSubsystem (event bus), GraphicsModeManager (PathTracer/HWRT toggle)
+    │       │   ├── Character/                  # CatCharacter, CatPlayerController, CatAnimInstance (27 clips + 4-paw IK), CatJumpComponent, CatPawSwipeComponent
+    │       │   ├── AI/                         # CatAIController, CatNavJumpLinkBuilder, CatCombatComponent
+    │       │   ├── World/                      # InteractableDoor, SwattableProp, EasterEggTrigger, RoborockVacuumActor, LawnGrassManager
+    │       │   ├── Audio/                      # CatAudioSubsystem (MetaSounds / procedural DSP synth, surface footsteps, spatial occlusion)
+    │       │   ├── UI/                         # CatSelectionSubsystem, CatSelectionWidget, MinimalHUDWidget
+    │       │   └── Tests/                      # CatAutomatedVerificationTest (Unreal Automation / C++ Gauntlet verification)
+    └── Content/
+        ├── Maps/MainHouse7931.umap
+        ├── Characters/Cats/{Cheezit,Oreo,Tokoyami}/
+        ├── World/{HeroShell,HeroGlass,Furniture,Doors,Props,NeighborhoodInstances,Sky}/
+        └── Audio/{MetaSounds,Attenuation,Reverb}/
+```
+
+
+================================================================================
+SECTION 9: PHASED EXECUTION & AUTOMATED VERIFICATION PROTOCOL
+================================================================================
+
+Execute all 6 phases end-to-end without leaving stubs or `TODO`s:
+
+- **Phase 1 — Toolchain Discovery & Blender Export (`./tools/export_to_unreal.py`)**:
+  Locate `UE_5.9` and Blender 5.x dynamically; run `export_to_unreal.py` read-only on
+  `./Models/House/house_replica.blend` to bake `environment_sky.exr`, render 5 Cycles
+  reference stills, strip 50M+ grass particle blades, separate `hero_glass.glb`,
+  center all door pivots, extract 120+ centered `SwattableProp` meshes, deduplicate
+  the 76 neighbor houses & 42+ vehicles, and write verified manifests.
+- **Phase 2 — C++20 Project Scaffolding & Clean UBT Compilation**:
+  Generate `UnrealCatSim/` (`CatSimulator.uproject`, `Config/*.ini` with DX12 +
+  Real-Time Path Tracing + `r.AllowStaticLighting=False`, and full C++20 gameplay,
+  animation/IK, physics, AI, selection UI, and audio source files). Compile via
+  `Build.bat` with **0 errors and 0 warnings**.
+- **Phase 3 — Automated Interchange Import, Path-Traced Materials & World Assembly**:
+  Run `UnrealEditor-Cmd.exe` with `./tools/ue_build_world.py` to import `./Models/Cats/*.glb`
+  and all world `.glb`s, verify coordinate alignment (`< 0.5 UU` tolerance) and cat
+  forward orientation, configure `MSM_ThinTranslucent` window glass (verifying bright
+  sunlight transmission into all rooms!), `CTF_UseComplexAsSimple` static climbable
+  collision, `Simple` convex collision on `ASwattableProp`s, `UInstancedStaticMeshComponent`
+  neighbor/vehicle/grass instances, `Sun_SoCal_Daylight` + `environment_sky.exr`, and
+  save `/Game/Maps/MainHouse7931`. Render matching camera views in Unreal Path Tracer
+  and compare visually against `./tools/cycles_reference_renders/`!
+- **Phase 4 — Character Selection, Universal Jumping, Doors, Props, AI & Brawls**:
+  Verify the live sunlit 3D Character Selection Screen (`Idle_Sit` -> mouse hover or
+  keyboard focus triggers signature `Dance_*` -> click/`Enter` blends into gameplay
+  while the other 2 become live AI housemates), universal ballistic jumping onto
+  any surface, `LMB` door opening & prop batting, social sniff/cuddle/chase, GTA cat
+  fights with Niagara fur tufts, Easter-egg dance parties, and rideable Roborock!
+- **Phase 5 — MetaSounds & Spatial/Occluded Audio Polish**:
+  Verify vocalizations, surface-specific paw steps, velocity-scaled prop clinks, door
+  foley, dance grooves, and ray-cast door/wall occlusion.
+- **Phase 6 — Automated End-to-End Verification & Visual Sign-Off**:
+  Run automated C++ / Python verification inside `MainHouse7931` (`-dx12`) asserting:
+  1. **Zero-Bake Real-Time Path Tracing Gate**: `r.AllowStaticLighting == 0`, active
+     DX12 Hardware Ray Tracing / Path Tracing (`NNEDenoiser` + `TSR`), bright sunlit
+     interiors matching `./tools/cycles_reference_renders/`, and smooth real-time
+     frame pacing!
+  2. **Character Selection Gate**: Cheezit, Oreo, and Tokoyami spawn inside Hero House
+     `7931` (`X in [0..1220] UU`, `Y in [-1417..0] UU`) in `Idle_Sit`; hover/keyboard
+     focus activates `Dance_01/02/03` on the focused cat only; selection possesses 1
+     player cat + 2 live AI housemate cats.
+  3. **Universal Perch & Collider Gate**: Automated jump solver lands stably on `>= 15`
+     indoor/outdoor perches (sofa, coffee table, kitchen counter, dining table, window
+     sill, Office cat condo, rattan cat tower, 2F stairs/bridge, Master bed, Jonah's
+     headboard ledge, bathroom vanity, pergola couch, car roof) + crouch fits under
+     beds/tables.
+  4. **Doors, Chaos Props, Brawl, Dance & Audio Gate**: Automated `LMB` swipe opens
+     closed hinged (`DF1`, `Door_1F_JackJill`, `Door_1F_CoatLouver`, `SideGate`) and
+     sliding (`DB1_PatioSlider`) doors, imparts Chaos impulse to `ASwattableProp`s
+     with zero tunneling, triggers combat standoff -> brawl -> flee, triggers 3-cat
+     Easter-egg dance parties, and saves high-res path-traced verification captures to
+     `./UnrealCatSim/Saved/VerificationRenders/` alongside `./run_game.bat` and `README.md`.
+</pasted_content id="ac56">
+ 

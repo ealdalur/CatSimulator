@@ -1,0 +1,33 @@
+{
+	"FileVersion": 3,
+	"EngineAssociation": "5.9",
+	"Category": "",
+	"Description": "Cat Simulator - real-time path-traced open-world cat sandbox (House 7931)",
+	"Modules": [
+		{
+			"Name": "CatSimulator",
+			"Type": "Runtime",
+			"LoadingPhase": "Default",
+			"AdditionalDependencies": [ "Engine", "EnhancedInput", "UMG", "AIModule", "NavigationSystem", "AudioMixer" ]
+		},
+		{
+			"Name": "CatSimulatorEditor",
+			"Type": "Editor",
+			"LoadingPhase": "PostEngineInit"
+		}
+	],
+	"Plugins": [
+		{ "Name": "EnhancedInput", "Enabled": true },
+		{ "Name": "Metasound", "Enabled": true },
+		{ "Name": "NNEDenoiser", "Enabled": true },
+		{ "Name": "NNERuntimeORT", "Enabled": true },
+		{ "Name": "Interchange", "Enabled": true },
+		{ "Name": "InterchangeEditor", "Enabled": true },
+		{ "Name": "PythonScriptPlugin", "Enabled": true },
+		{ "Name": "EditorScriptingUtilities", "Enabled": true },
+		{ "Name": "Niagara", "Enabled": true },
+		{ "Name": "Synthesis", "Enabled": true },
+		{ "Name": "Fab", "Enabled": false },
+		{ "Name": "ModelingToolsEditorMode", "Enabled": false, "TargetAllowList": [ "Editor" ] }
+	]
+}

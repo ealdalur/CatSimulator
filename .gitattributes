@@ -1,0 +1,6 @@
+# Normalise text files; Windows scripts must keep CRLF (cmd.exe misparses labels/blocks with LF).
+* text=auto
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.ini text eol=crlf

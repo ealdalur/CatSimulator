@@ -1,0 +1,452 @@
+# Cat Simulator — Unreal Engine 5.9
+
+Three cats, Cheezit, Oreo and Tokoyami, in a 1:1 replica of the house at 7931. The house comes from
+`Models/House/house_replica.blend` and the cats from `Models/Cats/*.glb`. The game is a C++20 UE 5.9
+project in `UnrealCatSim/`, built with UnrealBuildTool. Every path is relative to this folder.
+
+## Requirements
+
+| Tool | Notes |
+|---|---|
+| Unreal Engine 5.9 | Found automatically; see *Tool discovery*. |
+| Visual Studio 2022/2026 + MSVC 14.50 | UBT 5.9 rejects MSVC 14.51. Install the "MSVC v14.50" component. |
+| Blender 5.x | Exports `UnrealCatSim/RawImports` from the source .blend (required on a fresh clone). |
+| DX12 GPU with hardware ray tracing | Needed for Lumen HWRT, ray-traced shadows and the path tracer. |
+
+## Fresh clone
+
+The repository holds only source code, config and scripts. The source models and everything generated from them are
+not versioned (see `.gitignore`):
+
+1. `git clone https://github.com/ealdalur/CatSimulator`
+2. Copy the `Models` folder (`Models/House/house_replica.blend`, `Models/Cats/*.glb`) into the clone's root.
+3. Run `build_project.bat`. It exports `RawImports` from Blender (about 35 min), compiles both targets, and builds
+   every asset and the map under `UnrealCatSim/Content` (about 25 min).
+4. Run `run_game.bat`.
+
+`build_project.bat /gfxaudit` also re-renders the Cycles references the first time (about 25 min on the GPU).
+
+## Quick start
+
+```bat
+build_project.bat            :: export (only if needed) -> compile -> build the world map
+run_game.bat                 :: /Game/Maps/MainHouse7931 -game -dx12
+```
+
+`build_project.bat` options:
+
+| Switch | Effect |
+|---|---|
+| `/reexport` | Rerun the Blender export even if `RawImports` already exists. |
+| `/noexport` | Never run Blender. |
+| `/reimport` | Re-import every asset through Interchange (`CATSIM_REIMPORT=1`). |
+| `/noworld` | Compile only. |
+| `/nogame` | Skip the standalone `CatSimulator` game target. |
+| `/test` | Run the `CatSim.*` automation tests. |
+| `/verify` | Run the Phase 6 in-map verification (see below). |
+| `/gfxaudit` | Run the graphics audit: Cycles references (if missing), game captures in both modes, comparison report (see below). |
+| `/rerender` | With `/gfxaudit`: re-render the Cycles references even if they exist. |
+
+Logs go to `tools/logs/`.
+
+### Tool discovery (`tools/find_tools.ps1`)
+
+- **Unreal Engine 5.9** is searched for in this order:
+  1. `%UE5_ROOT%`
+  2. `%ProgramData%\Epic\UnrealEngineLauncher\LauncherInstalled.dat`
+  3. The registry: `HKLM\SOFTWARE\EpicGames\Unreal Engine\5.9` and `HKCU\Software\Epic Games\Unreal Engine\Builds`
+  4. `Epic Games\UE_5.9` under Program Files, the user profile and the root of every fixed drive
+- **Blender** is searched for in this order: `%BLENDER_EXE%`, then `blender` on `PATH`, then the newest
+  `Program Files\Blender Foundation\Blender *`.
+
+## Pipeline
+
+| Phase | Entry point | Output |
+|---|---|---|
+| 1. Export | `tools/export_to_unreal.py`, headless Blender | `UnrealCatSim/RawImports/{Hero,Doors,Props,Instances,Sky,Manifests,ViewTransform}` |
+| 2. Code | `UnrealCatSim/Source/{CatSimulator,CatSimulatorEditor}` | Compiles with 0 errors and 0 warnings |
+| 3. World | `tools/ue_build_world.py`, `UnrealEditor-Cmd -run=pythonscript` | `/Game/Maps/MainHouse7931` and `tools/logs/ue_build_report.json` |
+| 4–5. Gameplay and audio | C++ runtime module | — |
+| 6. Verification | `-CatVerify` (`ACatVerificationRunner`) | `UnrealCatSim/Saved/VerificationRenders/` |
+
+**The source assets are read-only.** The exporter installs a `save_pre` handler that raises an error,
+so `house_replica.blend` can never be written. The world builder only reads `Models/Cats/*.glb` and
+writes nothing outside `UnrealCatSim/Content`.
+
+### Coordinate contract
+
+Blender uses metres, right-handed, Z-up. UE uses centimetres, left-handed, Z-up. The conversion is
+`P_ue = (100x, −100y, 100z)`. The world builder checks every hero mesh's bounds against
+`_hero_layout.json` and fails the step if the error reaches 0.5 UU. The current worst error is 0.0001 UU.
+
+### World builder steps
+
+Set `CATSIM_STEPS` to run a subset; the default runs all five.
+
+| Step | What it does |
+|---|---|
+| `materials` | Master materials, built in C++ by `UCatEditorLibrary::BuildMasterMaterial`: <ul><li>window glass (ThinTranslucent)</li><li>frosted glass</li><li>pool (SingleLayerWater)</li><li>shower curtain (TwoSidedFoliage)</li><li>cat coat (Cloth / Specular 0.12)</li><li>eyes (ClearCoat)</li><li>vehicle paint</li><li>grass</li><li>sky dome</li></ul> Also creates `MPC_CatWorld` and the physical materials. |
+| `cats` | Interchange import into `/Game/Characters/Cats/<Name>/`. All three cats share Cheezit's 31-bone skeleton and get 27 clips each. Also builds `DA_<Name>` profiles and the coat/eye material instances. |
+| `world` | <ul><li>hero zones, doors, props, neighbourhood chunks, ISM sources, vehicles, grass tuft</li><li>the sky EXRs, imported as long-lat TextureCubes</li><li>material remapping</li></ul> |
+| `collision` | Complex-as-simple on architecture; convex or box shapes on props. |
+| `level` | <ul><li>actors, ISM groups, doors, props, easter eggs, Roborock</li><li>the selection stage and the 3 cats</li><li>nav links and HISM grass</li><li>sun, SkyLight, sky dome, post-process volume, reverb volumes, nav bounds</li><li>25 CineCameras with fixed exposure</li></ul> Then saves the map. |
+
+The builder is idempotent. An asset folder that already has content is skipped unless `/reimport` is used.
+
+## Controls
+
+| Key | Action |
+|---|---|
+| A/D, ←/→, Tab, 1–3 | Choose a cat on the selection stage |
+| Enter / Space | Confirm the cat |
+| WASD / mouse | Move / look |
+| Shift | Sprint |
+| Space | Jump. Aim at a perch: a ballistic arc with a landing ring is shown. |
+| C | Crouch; lets the cat fit under beds and tables |
+| Left mouse | Paw swipe: doors, props, other cats (fights), easter eggs |
+| E | Social (groom / headbutt) |
+| V | Dance |
+| F1 | Control legend |
+| F5 | Switch render mode: path tracer or Lumen HWRT |
+| F6 | Path tracer samples per pixel |
+| P | Photo |
+| Esc | Pause |
+
+## Phase 6 verification
+
+```bat
+build_project.bat /noexport /noworld /verify
+```
+
+This launches the map with `-game -dx12 -CatVerify -CatVerifyQuit`. The runner checks these gates:
+
+| Gate | What is checked |
+|---|---|
+| Rendering | Static lighting off, D3D12, ray tracing, anti-aliasing, NNE denoiser, Lumen HWRT. Frame pacing in both modes: p99 ≤ 2× median. |
+| Selection | Line-up, focus dance, confirm. Results in one player cat and two AI cats. |
+| Perches | ≥ 15 perches reached with real jumps. AI nav jump links exist. The cat can crawl under beds and tables. |
+| Doors | DF1, JackJill, CoatLouver, SideGate and the patio slider open away from the cat. |
+| Props | Swatted props never tunnel through static geometry. |
+| Fight | Goes standoff → brawl → flee. |
+| Easter egg | The family TV egg makes all 3 cats dance. |
+| Captures | Path-traced and Lumen captures of the 5 reference cameras, compared with the Cycles stills on a log-luminance grid: \|ΔEV\| ≤ 1 and correlation ≥ 0.6. |
+
+The output is in `UnrealCatSim/Saved/VerificationRenders/`:
+- `verification_report.json`
+- `UE_PT_<cam>.png`
+- `UE_Lumen_<cam>.png`
+
+Runner options:
+
+| Option | Effect |
+|---|---|
+| `-CatCaptureSPP=<n>` | Path-tracer samples per capture. The default is 128. |
+| `-CatVerifySteps=gate4_doors,capture_PT` | Runs only the steps whose names start with these prefixes. The selection steps, the snapshot/diagnostic steps and the final restore always run. |
+
+How the captures work:
+- **Frame read.** Captures go through `FScreenshotRequest` and `UGameViewportClient::OnScreenshotCaptured`.
+  Pixels are read inside the viewport draw, before Present. Calling `ReadPixels` from Tick returns black on
+  DX12 flip-model swap chains.
+- **Paused game.** The game is paused during captures, in three steps:
+  1. The runner switches to the reference camera while the game is still running.
+  2. It renders a few frames, then pauses.
+  3. While paused, it updates the camera manager every tick, because the engine doesn't do that while paused.
+
+  The order matters. While the world is paused, UE keeps each view's previous-frame matrices read-only
+  (`bStatePrevViewInfoIsReadOnly`). A camera switch made after pausing therefore looks like a large camera move
+  on every frame, and the path tracer restarts accumulation each time, so it never gets past 1 spp.
+- **Path-tracer readiness.** A small scene view extension reads the view state's accumulated sample index. A
+  path-traced capture is taken only once that index reaches `-CatCaptureSPP`.
+- **Frame pacing with a moving camera.** The pacing step pans Cam_09 by ±30° (up to 60°/s), then restores its
+  authored rotation. A static view would let the path tracer finish its samples and idle, so the step would
+  time empty frames.
+- **Shader warm-up.** Uncooked `-game` runs compile shaders on demand. Captures and frame-pacing windows
+  start only once the shader queue is empty.
+
+## Graphics audit
+
+```bat
+build_project.bat /noexport /noworld /gfxaudit
+```
+
+The audit compares the game against Blender Cycles shot for shot. Everything is written to `UnrealCatSim/GraphicsAudit/`:
+
+| Folder | Contents |
+|---|---|
+| `Reference/` | Cycles renders of all 25 blend cameras plus 6 three-cat showcases (`<shot>.png` and scene-linear `<shot>.exr`). Made by `tools/graphics_audit/render_cycles_reference.py`, using the scene's own settings: AgX with the Medium High Contrast look, per-camera exposure, 128 spp, OIDN. |
+| `scenes.json` | The shot list. Each showcase records its camera, plus each cat's position, yaw and idle pose, solved by raycasts in the blend. |
+| `ViewTransform/` | The scene's view transform, baked to a 64³ LUT (`tools/graphics_audit/view_lut.py`). |
+| `Game/` | The same shots captured in the game (`-CatGfxAudit`): `Mode1_PathTracer/`, `Mode2_Lumen/`, `Selection/` (the cat-selection screen with each cat focused), `captures.json`. |
+| `Report/` | `report.html` / `report.md` / `metrics.json` from `tools/graphics_audit/compare_audit.py`. Per shot and mode: EV offset, CIEDE2000 mean / 95th percentile / % of pixels above 10, colour cast, SSIM, worst tile. `Sheets/<shot>.png` has columns Reference, Mode 2, Mode 1; row 1 shows the images, row 2 the luminance difference (±2 EV), row 3 the ΔE map. |
+| `Diagnostics/` | `blend_materials.json`, a read-only audit of how every blend material maps its textures. `LumenViz/` holds `r.Lumen.Visualize` captures (`-CatGfxLumenViz=3,5,8,13`); `Variants/<name>/` holds `-CatGfxVariants` captures. |
+| `CyclesIDs/` | Cycles 1-spp Cryptomatte object + material ID maps per shot (`tools/graphics_audit/diag_cycles_ids.py`), used to compare renderers per object. |
+| `Baseline/` | The first audit run (before the fixes below), kept for before/after comparison. |
+
+Game-side audit options:
+
+| Option | Effect |
+|---|---|
+| `-CatGfxShots=Cam_01,Cats_` | Only shots whose names start with these prefixes. |
+| `-CatGfxModes=1`, `2` or `12` | Path tracer, Lumen, or both. |
+| `-CatCaptureSPP=<n>` | Path-tracer samples per capture. The default is 128. |
+| `-CatGfxLumenViz=3,5,8,13` | After each Lumen shot, also capture these `r.Lumen.Visualize` modes. |
+| `-CatGfxVariants="base=\|a=cmd1;cmd2"` | A/B test in one launch: one Lumen pass per variant (a `pt_` name uses the path tracer), its console commands run first (cumulative). Extra commands: `cat.pp.LumenDiffuseColorBoost <v>` (post-process value), `cat.light.sun <scale>` / `cat.light.sky <scale>` (relative to the authored intensity; exposure stays on the authored sun), `cat.gfx.settle <s>` (Lumen convergence time per shot, default 4 s), `cat.gfx.hide <a,b>` (hide static meshes whose name contains a token; `cat.gfx.hide` alone restores), `cat.mat.scalar <token> <param> <value>` (dynamic-instance override of a scalar parameter on every slot whose material name contains the token). |
+
+Per-object diagnostics (run with Blender's Python, `python.exe -I`):
+
+| Script | Use |
+|---|---|
+| `diag_glow_rank.py <CyclesIDs> <GraphicsAudit> <out.json> [Lumen dir]` | Mean luminance per (object, material) in Cycles, Lumen and the path tracer; lists "glow" candidates (Lumen much brighter than Cycles while the path tracer is not). |
+| `diag_wall_color.py <CyclesIDs> <GraphicsAudit> <Lumen dir>` | White-wall blue/red ratio and luminance per interior shot. |
+| `diag_strip.py` (Blender `--python`) | Side-by-side image strips. |
+| `diag_light_split.py <GraphicsAudit> <shots> [mat]` | Sun / sky decomposition: mean linear luminance of the room surfaces (Cycles IDs, glass and mirrors excluded) in Cycles, Lumen and the path tracer, for full, sun-only and sky-only lighting. Needs `render_cycles_reference.py --light sun\|sky --out Reference_sun\|Reference_sky` and the variants `sun` (`cat.light.sky 0`), `pt_sun`, `sky` (`cat.light.sky 1;cat.light.sun 0`), `pt_sky`. `mat` adds a per-material table. |
+
+The gameplay verification (`/verify`) is separate and does not run during the audit.
+
+### What keeps the game close to Cycles
+
+- **View transform.** The game's tonemapper is replaced by `M_CatViewTransform`, a post-process material that
+  applies the baked AgX LUT to scene-linear colour. Bloom is off, as in the blend.
+- **Texture coordinates.** Most blend materials map textures through Geometry/Object coordinates, often with
+  Box projection, and glTF cannot express that. The exporter evaluates each material's mapping and bakes it
+  into UV0. Mapping nodes, axis swizzles (Separate/Combine XYZ) and constant vector math are supported.
+  Statistics are logged as `uv-bake stats` and written to `Manifests/_uv_bake.json`.
+  - Baked UVs are shifted by whole tiles to keep the values small, but only for Repeat images (even tiles for
+    Mirror). Blender's Extend images export as glTF CLAMP_TO_EDGE, so a shift would make UE sample the
+    edge texels instead. A u minimum of −1e-7 once moved the garage slab to u 1..2, which streaked the whole
+    floor and blanked the office canvases.
+- **Base-colour chains.** glTF can carry one image per input. When the blend tints or mixes the base
+  texture, the exporter keeps the chain's average effect as `baseColorFactor`, computed as the chain
+  estimate divided by the image's mean linear colour. The backyard block, for example, is the texture
+  × (0.84, 0.73, 0.58).
+- **Reimports.** Interchange's `replace_existing` refreshes meshes and textures but keeps existing materials.
+  Old materials kept applying an earlier export's texture transform on top of the baked UVs, so the bricks
+  came out about 1.6× too big. With `CATSIM_REIMPORT=1`, the world builder therefore deletes each import
+  folder's `Materials/` and `StaticMeshes/` before importing.
+- **glTF material fixes.** Blender's glTF exporter ignores Sheen Weight, which made the UE Cloth fuzz far too
+  strong: white lawns and fabrics. It also writes empty clearcoat extensions, which make Interchange drop
+  sheen. The exporter patches each GLB after export (`fix_glb_materials`). Procedural base colours (noise,
+  colour ramps) are estimated as constants.
+- **Translucency routing.** Lumen lights blended translucency from a coarse volume, so any transmissive
+  material left as Interchange translucency glowed white in dark rooms. This affected bulb covers, the
+  makeup mirror, the soap dispenser, figurines and seat textures. The fix has two parts:
+  - The exporter records every transmissive or constant-alpha material in
+    `Manifests/_translucent_materials.json`. The world builder then picks the glass master from those
+    optics, not from the name. Coloured glass gets its own `TransmittanceColor`.
+  - Texture alpha that is opaque everywhere exports as OPAQUE, and binary cut-outs export as MASK.
+  - The same manifest lists every plainly opaque Principled material under `opaque`. Name rules never turn
+    those into glass. For example, `Bulb_Pract_Frosted` is a white diffuse shade in Cycles.
+- **Fabric sheen.** A Cycles furnace test of Principled sheen (weight 1, roughness 0.5) gives a directional
+  albedo of 0.02 face-on, 0.15 at N·V 0.5 and 0.42 at N·V 0.2. UE's Cloth model gives about 0.2 face-on,
+  ten times as much, which washed out red, brown and charcoal fabrics. Materials with sheen therefore use
+  `M_FabricSheen` instead:
+  - it blends `A(N·V) = 0.015 + K(1 − N·V)^P` over the base colour, conserving energy the way Cycles does;
+  - K and P are fitted per sheen roughness.
+- **Normal-map strength.** Blender's Normal Map strength is exported as glTF `normalTexture.scale`:
+  - most of the blend sits at 0.1–0.6 (walls 0.10–0.14, fabrics 0.3–0.7);
+  - Interchange's own materials apply it;
+  - the project masters (`M_FabricSheen`, the cats and other textured masters) apply it through a
+    `NormalScale` parameter, using glTF's xy × scale.
+
+  Before this, those masters applied every normal map at full strength, which exaggerated the quilt grid
+  on the comforters.
+- **Lumen surface cache.** Lumen keeps at most 32 cards per mesh, and 12 by default. Hero geometry used to be
+  merged into 4 m chunks of up to about 480 objects, which left holes in the surface cache (visible with
+  `r.Lumen.Visualize 13`). Interiors lost their multi-bounce light and leaked colour. The exporter now
+  writes 2 m chunks, gives every object larger than 3 m its own mesh, and the world builder sets
+  `MaxLumenMeshCards=32`.
+  - **No merges across walls.** A 2 m cell alone merged whatever shared floor plan: `HS_downstairs_53_55`
+    joined the foyer's litter robot and rattan cat tower with the kitchen range behind the 12 cm stair wall.
+    Cards are per mesh, so the foyer wall's surface-cache bounce rays sampled the sky-lit kitchen side, which
+    put a cyan halo next to the robot (hiding that mesh took the halo from +1.61 to +0.01 EV against Cycles
+    sky-only). Each cell is now split into groups of objects whose bounding boxes touch within 2 cm
+    (`touch_groups`): an asset's parts touch, rooms are separated by wall thickness. About 810 hero meshes.
+- **Vehicles.** Each vehicle class is decimated to at most 200k triangles. The sources have 0.5–2.1 M. The
+  old 25k budget crumpled the body panels, and their normals then mirrored the ground. Smooth normals are
+  rebuilt with sharp edges above 35°.
+  - Window tint follows the blend. Cycles tints transmission by the glass base colour; the templates range
+    from clear (0.8–1.0) through 0.35–0.57 to privacy glass (0.10).
+  - Each vehicle glass material gets its own `MI_Veh_*` instance with that tint as `TransmittanceColor`.
+  - Previously, all of them used one dark 0.32 tint.
+- **Glass and water.** Window and vehicle glass is ThinTranslucent with no raster refraction: thin panes don't
+  shift the view behind them. Its Specular is 0.5 (F0 0.04, IOR 1.5) per face. The blend's panes and shelves
+  are closed slabs, 758 of the 776 window objects, so both interfaces are drawn.
+  - Mode 2 traces translucency with Lumen ray-traced translucency (`r.RayTracedTranslucency.Allowed 1`,
+    hit-lighting shadow rays through translucency). Raster translucency gives Lumen reflections only to the
+    front-most layer. The other layers (back faces of closed slabs, globes, bottles) read the translucency
+    radiance cache, or "unshadowed skylight" where it has no probe, and that made glass glow indoors.
+  - Without Substrate, ray-traced translucency ignores IOR and `TransmittanceColor` and treats each hit as
+    an opacity blend. The glass masters therefore branch with a `PathTracingQualitySwitch`:
+    - the path tracer keeps the ThinTranslucent parameters;
+    - the Lumen branch uses Opacity = Fresnel + (1 − Fresnel) · absorption, Metallic 1 and BaseColor =
+      Fresnel / Opacity. Each face reflects Fresnel (F0 0.04) and transmits (1 − F) · T, with no diffuse
+      term to glow. Transmission hue is reduced to its luminance.
+  - Each pane is a closed slab, so a path crosses two faces per pane. The default event budgets (4 primary,
+    2 secondary) are raised to 8 and 6 so views through two panes are not cut short.
+  - **Glass never shares a mesh with opaque sections.** Ray-tracing instance masks are per mesh, not per
+    section, and with ray-traced translucency on, Lumen's opaque GI and reflection rays stop skipping
+    translucent sections (`SkipTranslucent = 0` in the engine's `LumenHardwareRayTracingMaterials.cpp`). Glass
+    merged with frames or furniture was therefore an opaque sheet to Lumen: the window chunks also held a few
+    opaque "glass"-named materials (litter-robot OLED, phone screens), so most windows blocked daylight, and
+    the shower glass was a black slab in the master-bath mirror. Turning RTT off brightened the interiors by
+    0.1–0.6 EV. The exporter now classifies every material the way the UE build will (`ue_translucent`:
+    glass-master routing, or texture alpha left as BLEND). Hero objects go to the glass chunks or the opaque
+    chunks by that class, and mixed objects are split face by face. Doors, props and neighbourhood chunks get a
+    separate `<mesh>_gl` glass mesh (`AInteractableDoor::LeafGlass`, `ASwattableProp::GlassPart`; no
+    collision, no opaque shadow).
+  - **Light-path glass.** The blend's windows, frosted panes, shower glass and shelves (14 materials, listed
+    by the exporter's `lightpath` step under `light_path_transparent`) switch to a Transparent BSDF
+    (≈0.98) for shadow and diffuse rays: sunlight and bounce light cross each face with no Fresnel loss. The
+    physical pane passes about 0.75 through a closed slab, which cost every sunlit room about 0.5 EV in the
+    path tracer. The glass masters' `LightPath*` parameters give those ray types Opacity 0, Specular 0,
+    Roughness 0 and the Blender transparent colour (path tracer only, through `PathTracingRayTypeSwitch`;
+    Lumen's GI already ignores translucent-only meshes).
+  - Lumen reflection screen traces are off (`r.Lumen.Reflections.ScreenTraces 0`). A mirror's reflected rays
+    leave the screen almost at once, and the screen trace returned on-screen geometry along the way: Cam_20's
+    side mirror showed the vanity instead of the towel rack. Hit-lighting reflections trace them in the scene.
+  - Frosted window glass (`Glass_Frosted`) is a bright white sheet from indoors in Cycles: its Translucent
+    BSDF scatters the outdoor light. Neither UE renderer transmits diffusely here, so `MI_Glass_FrostedWindow`
+    adds a `DaylightGlow` emissive (`FROST_DAYLIGHT_GLOW` × the Blender-to-lux factor, from the Cycles
+    reference radiance). It is emitted only when the view runs outward from the house centre, so the panes
+    do not glow seen from the street. In the path tracer a `PathTracingRayTypeSwitch` shows camera and glossy
+    rays an opaque glowing sheet, while diffuse-bounce and shadow rays see the plain 8% pane, so real daylight
+    lights the room and the glow is not added twice. Other materials routed to the frosted master keep
+    DaylightGlow 0. Measured with `cat.mat.scalar FrostedWindow DaylightGlow 0`, the glow's glossy reflections are what
+    make the path-traced bathrooms bright (Cam_19 room surfaces +0.62 → −0.08 EV without it), because the
+    glow is one constant calibrated on Cam_20, whatever the pane's orientation. The Cam_18 window, for one,
+    is in the neighbour house's full shadow in both renderers.
+    The path tracer therefore swaps it out: the world builder makes a twin `<instance>_PT` on
+    `M_FrostedPane_PT` (Masked TwoSidedFoliage), and `UCatGraphicsSubsystem` puts every slot that has a `_PT`
+    twin on it while Mode 1 runs and back when Mode 2 runs. The path tracer's foliage BSDF is a Lambertian
+    transmitter (diffuse = BaseColor, transmission = SubsurfaceColor), the same model as the blend's
+    Translucent BSDF, so the pane is lit by the actual sun, sky and neighbouring walls. Its colours come from the
+    blend's node values: 0.42 Translucent + 0.58 rough glass, folded to transmission ≈ (0.84, 0.83, 0.79).
+    Camera and glossy rays see the pane; diffuse and shadow rays pass, as with the blend's Transparent 0.99.
+    Lumen keeps the DaylightGlow instance.
+  - **Shower curtain.** In the blend, `Curtain_Bath1_Trees` is a 0.74 Transparent BSDF for shadow and
+    diffuse rays: sunlight crosses it and it reflects no bounce light. UE's `M_TwoSidedFoliage` (Masked) cuts
+    those path-tracer rays out with probability `LightPathTransparent` on a 1.5 mm world-space hash, which
+    averages to the same filter. Camera, mirror, raster and Lumen views stay opaque.
+
+  The pool uses SingleLayerWater with absorption converted from the Cycles
+  volume (UE's coefficients are per centimetre). Its ripple normal is in world space, and its surface does
+  not cast shadows, matching the blend. Its Opacity pin is wired to 0. In SingleLayerWater, Opacity means
+  "surface coverage over the water" (foam). The raster path scales the whole underwater term by
+  1 − Opacity, and an unconnected pin defaults to 1. Left unwired, Mode 2 showed only a black reflective
+  surface. The path tracer ignores this pin.
+- **Material chains are baked by Cycles.** Where a Principled input is an image followed by colour
+  operations (Mix, Hue/Saturation, Color Ramp, Curves, Invert, Math…), the exporter's `bake_chain` bakes the
+  chain into a new texture in the image's own UV space, with a Cycles emission bake (`RawImports/Baked`, listed
+  in `Manifests/_baked_chains.json`). UE then gets the per-texel value Cycles computes. The older estimate,
+  texture × one average tint capped at 1, made a Hue/Saturation chain 16% too bright, for example. Chains with
+  procedural textures or geometry/view inputs are not functions of the texture coordinate and still use the
+  estimate.
+  The bake runs on a helper plane in a separate scene. It is deselected after each bake, and `export_glb` fails
+  if any `__catsim*` helper reaches a GLB: glTF's `use_selection` also sees objects selected in other scenes,
+  and in v11 the plane rode into every later GLB and replaced the lawn's grass tuft.
+- **Lumen World Cache.** UE 5.9's World Cache replaces the surface cache with a path-traced per-cell cache.
+  Tested with `r.Lumen.WorldCache.Supported=1`: the cache fills, but its stored lighting is near zero indoors
+  (1–2 EV darker, Cam_18 black), with or without MegaLights and with a 20 s settle. It stays unsupported.
+- **Sun colour.** `LightColor` is an `FColor` that the renderer decodes as sRGB, so the linear Blender colour
+  (1, 0.855, 0.675) is set with `set_light_color(..., True)`. With `False` the sun arrived as (1, 0.70, 0.41):
+  about 0.23 EV dim and too orange, in both renderers.
+- **Path-tracer energy.** Mode 1 runs up to 16 bounces, the same as the blend's `max_bounces`. Cycles clamps
+  indirect samples at 30 in absolute scene-linear units. UE's `r.PathTracing.MaxPathIntensity` is instead
+  relative to the current exposure, so the equivalent is 36·2^ev: about 33 outdoors and up to about 1400
+  in the dark bathrooms.
+  - The audit sets that value per shot.
+  - Gameplay uses 512.
+  - The old fixed value of 15 cut the bounced sunlight in interiors by 1–3 EV.
+- **Lumen energy.** Lumen's firefly clamps are also relative to exposure:
+  - `r.Lumen.ScreenProbeGather.MaxRayIntensity` (default 10);
+  - `...ShortRangeGI.MaxRayIntensity` (default 5);
+  - `r.LumenScene.Radiosity.MaxRayIntensity` (default 40);
+  - `r.Lumen.WorldCache.MaxRayIntensity` (default 40).
+
+  Mode 2 sets all four to 200, in `CatGraphicsSubsystem::ApplyMode` and in `DefaultEngine.ini`. With the
+  defaults, interiors were up to 4.4 EV darker than Cycles; the downstairs bath was the worst. With 200 the
+  five test interiors are 0.5–1.3 EV darker, with no visible fireflies. 1000 gave the same result.
+- **Selection stage.** The game starts in the family room by the sliding door, with the white couch beside
+  the cats and the TV wall behind them. The stage actor's position, (250, −1205) in `ue_build_world.py`, is
+  the authored shot. It was chosen with a Blender frustum raycast so the camera, 2.15 m east of the cats,
+  is clear of the kitchen barstool legs. An earlier position 40 cm further east put a leg 24 cm from the
+  lens.
+  - `ACatSelectionStage::ResolveLineup` can search around the actor for a better floor patch, but its
+    `SearchRadius` is 0. With a wider radius it drifted out under the pergola, which passed the indoor test.
+  - The search still checks:
+    - with `bRequireIndoors`, the lineup and the camera must both be under a ceiling;
+    - `YawPenalty` keeps the authored facing;
+    - the depth reward is capped, so open sky through the slider cannot win;
+    - it needs 1.2 m of clear space above it;
+    - nothing may stand between the lens and the cats, tested with 17×13 complex-collision rays.
+  - The result is logged as `Selection lineup:`. When it falls back to the actor's position, the log line
+    includes per-test rejection counts.
+- **On-screen engine messages.** Engine diagnostics stay in the log and are not drawn over the game. This
+  covers the ray-tracing PSO fallback notice, the RT geometry budget and shader compilation.
+  `DefaultEngine.ini` sets `bEnableOnScreenDebugMessages=False` and `bSuppressMapWarnings=True` for this.
+- **Ray-tracing geometry budget.** The red "RAY TRACING GEOMETRY - ALWAYS RESIDENT MEMORY EXCEEDS 20% OF THE
+  BUDGET" message compares the BLAS memory of each mesh's coarsest LOD with
+  `r.RayTracing.ResidentGeometryMemoryPoolSizeInMB`. The default is 400 MB. Every mesh here has a single LOD, so
+  all of it is always resident: about 190–240 MB. The pool is a streaming budget, not an allocation, and
+  `DefaultEngine.ini` raises it to 1536 MB.
+
+## Implementation notes and deviations
+
+- **Lumen lighting mode.** The spec asks for `r.Lumen.HardwareRayTracing.LightingMode=2`. UE 5.9 renumbered
+  this cvar, and `1` now means hit lighting for both GI and reflections, which is what the spec intends.
+  `DefaultEngine.ini` therefore uses `1`.
+- **Sky orientation.** The Blender bake puts the equirect centre on +X, but UE's long-lat import puts it on
+  −Y. To compensate:
+  - the SkyLight uses `SourceCubemapAngle = −90`
+  - the `M_SkyDome` lookup rotates the view vector to match
+
+  The sun azimuth in the HDR then lines up with the directional light.
+- **Two skies, as in Blender.** The Blender world shows a backdrop (gradient + clouds) to camera rays and uses a
+  separate physical sky for lighting. The UE level does the same:
+  - The SkyLight uses the lighting sky.
+  - The `SkyDome` uses the visible backdrop. It is drawn in game with `bAffectDynamicIndirectLighting=false` and
+    `CastShadow=false`.
+
+  With those settings the path tracer gives the dome only the camera ray mask, so it adds no GI, reflections or
+  shadows on top of the SkyLight. HWRT Lumen leaves the dome's sky material out of its ray-traced scene. Showing
+  the SkyLight directly (`r.PathTracing.VisibleLights=2`) would display the pale lighting sky instead.
+- **Exposure calibration.** The sun is 80,000 lux (the spec range is 65k–95k). The SkyLight and the sky dome
+  use the same scale, k = 80000/29. Each reference camera's fixed EV100 is `log2(k/1.2) − ev_exposure`, taken
+  from the Blender camera's exposure.
+- **Fur-tuft FX.** `AFurTuftBurst` uses `/Game/FX/NS_FurTufts` (Niagara) when that asset exists. Otherwise it
+  falls back to a self-simulated instanced-mesh burst that behaves the same, so fights always show fur
+  without a hand-authored Niagara asset.
+- **Audio.** All cat voices and effects (meows, hisses, purrs, swipes, door and prop impacts, Roborock) are
+  procedural `ISoundGenerator` synths (`CatSynthComponent`, `CatFxSynthComponents`). No sample assets are
+  needed. They are spatialised, occlusion-traced and routed to the reverb of each room's AudioVolume.
+- **Interchange in commandlets.** The world builder waits with `wait_until_all_tasks_done(False)`.
+  The argument is *bCancel*. Passing `True` puts the task system into a cancelled state, and every later
+  import in the same session then returns no assets without any error.
+- **Commandlet exit code.** Interchange's stock glTF material functions log harmless "Invalid input
+  AlphaMode/SpecularColorFactor" messages. The builder replaces those materials anyway. The messages still
+  make `UnrealEditor-Cmd` return 1, so `build_project.bat` judges success from the saved map and the
+  builder report instead.
+- **Collision in commandlets.** `UStaticMeshEditorSubsystem` is null in commandlets. Prop hulls are
+  therefore built directly with `DecomposeMeshToHulls` (V-HACD, up to 4 hulls), falling back to a bounds box.
+  Foliage sections are left out of the prop hulls. These are the material slots matching `Stem`, `Leaf`, `Vine`
+  and so on, on the 8 potted-plant props. Otherwise a hull around pothos vines trailing over a shelf edge
+  wraps the shelf board, and the pot can't be swatted.
+  Architecture uses double-sided complex-as-simple trimeshes.
+- **Sky-dome collision.** The sky-dome sphere uses the `NoCollision` profile. Its default sphere body would
+  enclose the whole house, and physics would then push every prop and cat out.
+- **Runtime cvar priority.** `UCatGraphicsSubsystem` writes its cvars with `ECVF_SetByCode`. Writes at
+  `SetByGameSetting` are silently ignored for any cvar that `DefaultEngine.ini` already sets, because
+  `SetByProjectSetting` has the higher priority. Runtime switching between modes would then do nothing.
+- **Belly crawl.** The bed and table gaps in the model are about 12–13 cm, but a UE capsule's half-height can't
+  be smaller than its radius. Crouching therefore shrinks the capsule to radius and half-height 5.5 cm. That
+  gives an 11 cm crawl, plus the ~2 cm CharacterMovement floor float.
+- **Navmesh.** The Cat navmesh is generated at runtime (`RuntimeGeneration=Dynamic`). It uses a fixed pool of
+  512 tiles. The default dynamic pool (bounds tiles × `AverageLayersPerTile` 3 = 60 tiles) is too small for two
+  storeys plus furniture tops at 5 cm cells, and tiles that don't fit are silently dropped.
+- **AI jump links.** `ACatNavJumpLinkBuilder` waits until the runtime navmesh has finished building, then creates
+  the ballistic floor↔perch links once. Link endpoints are actor-relative. The verification gate
+  `ai_jump_links` reports how many perches the links reach.
+- **Swipe targeting.** Outside a fight, a swipe picks its target in this order: door, then easter egg, then cat,
+  then props. In a fight, the other cat comes first. Without that, a brawl next to the family TV would set off
+  the easter egg instead of landing the hit.
+- **MSVC.** UBT 5.9 bans MSVC 14.51.x. Use 14.50.

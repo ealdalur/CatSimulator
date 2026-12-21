@@ -1,0 +1,114 @@
+// Editor-only helpers for tools/ue_build_world.py (exposed to Python as unreal.CatEditorLibrary).
+// Builds the spec's hand-tuned master materials as real material graphs, material instances that
+// inherit textures from the Interchange glTF instances, the MPC, and brush volumes.
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Kismet/BlueprintFunctionLibrary.h"
+#include "CatTypes.h"
+#include "CatEditorLibrary.generated.h"
+
+class UMaterial;
+class UMaterialInterface;
+class UMaterialInstanceConstant;
+class UMaterialParameterCollection;
+class UStaticMesh;
+class AVolume;
+class UTexture;
+class USkeletalMesh;
+class UAnimSequence;
+class UCatProfileDataAsset;
+
+UENUM(BlueprintType)
+enum class ECatMasterMaterial : uint8
+{
+	WindowGlassClear,   // ThinTranslucent, transmittance (0.95,0.97,0.96), opacity 0.06, roughness 0.02, specular 0.9, IOR 1.5
+	GlassFrosted,       // ThinTranslucent, roughness 0.38, transmittance (0.88,0.90,0.90)
+	PoolWater,          // SingleLayerWater, roughness 0.03, procedural ripple normal
+	FoliageCurtain,     // TwoSidedFoliage, SubsurfaceColor = BaseColor * 0.65
+	CatCoatCloth,       // Cloth (Cheezit / Oreo)
+	CatCoatSpecular,    // DefaultLit, specular 0.12 (Tokoyami)
+	CatEye,             // ClearCoat: roughness 0.08, clear coat 0.35, clear coat roughness 0.03
+	VehiclePaint,       // ClearCoat car paint, colour from PerInstanceCustomData[0..2]
+	GrassTuft,          // two-sided foliage, wind + cat bending WPO from MPC_CatWorld
+	LandingRing,        // unlit translucent ring
+	FurTuft,            // simple lit tuft, "Color" parameter
+	OpaqueTextured,     // DefaultLit textured master (BaseColorTex/Tint/NormalTex/Roughness)
+	SkyDome,            // unlit IsSky dome: SkyCube (long-lat cubemap, rotated -90 deg to the exporter's +X-centred bake) * SkyScale
+	ViewTransform,      // post-process, replaces the tonemapper: exposure, then Blender's view transform (AgX + look) from a baked 3D LUT strip
+	FabricSheen,        // DefaultLit textured master + Cycles microfibre sheen as an energy-conserving view-dependent layer
+	FrostedPanePT       // path-tracer twin of the frosted window: masked TwoSidedFoliage (Lambertian transmission), camera/glossy rays only
+};
+
+UCLASS()
+class CATSIMULATOREDITOR_API UCatEditorLibrary : public UBlueprintFunctionLibrary
+{
+	GENERATED_BODY()
+public:
+	/** Creates (or rebuilds in place) a master material at e.g. /Game/Materials/M_WindowGlass_Clear. */
+	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
+	static UMaterial* BuildMasterMaterial(ECatMasterMaterial Kind, const FString& AssetPath, UMaterialParameterCollection* CatWorldMPC = nullptr);
+
+	/** Material instance of Parent that copies base colour / normal / roughness from an imported (glTF) material. */
+	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
+	static UMaterialInstanceConstant* MakeInstanceFrom(UMaterialInterface* Source, UMaterialInterface* Parent, const FString& AssetPath);
+
+	/** Best-effort base colour texture / factor of an imported material (glTF MI parameters or used textures). */
+	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
+	static UTexture* FindBaseColorTexture(UMaterialInterface* Source, FLinearColor& OutFactor);
+
+	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
+	static UMaterialParameterCollection* BuildCatWorldMPC(const FString& AssetPath);
+
+	/** Spawns a volume of the given class with a box brush (PostProcess, Audio, NavMeshBounds, LightmassImportance...). */
+	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
+	static AVolume* SpawnBoxVolume(TSubclassOf<AVolume> VolumeClass, FVector Center, FVector Extent, const FString& Label);
+
+	/**
+	 * CTF_UseComplexAsSimple on a static mesh's body setup. Also enables collision on every LOD0 section,
+	 * forces LODForCollision 0 and re-cooks; returns a short description of the resulting collision state.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
+	static FString SetComplexAsSimple(UStaticMesh* Mesh, bool bEnable);
+
+	/**
+	 * Replace the simple collision of a mesh with up to MaxHulls convex hulls (V-HACD) or one bounds box.
+	 * Sections whose material slot name contains one of ExcludeMaterialKeywords (case-insensitive, e.g. trailing
+	 * foliage on a potted plant) are left out of the hulls and the box, as long as another section remains.
+	 * Works in commandlets (does not depend on UStaticMeshEditorSubsystem). Returns the element counts.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
+	static FString SetSimpleCollision(UStaticMesh* Mesh, bool bConvex, int32 MaxHulls, const TArray<FString>& ExcludeMaterialKeywords);
+
+	/** Creates/updates DA_<Cat> with mesh, the 27 clips (matched by ECatClip name) and the built-in personality. */
+	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
+	static UCatProfileDataAsset* BuildCatProfile(ECatId Cat, const FString& AssetPath, USkeletalMesh* Mesh, const TArray<UAnimSequence*>& Anims, const FString& AnimationFolder);
+
+	/** Reference-pose component-space bone location (cm). */
+	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
+	static FVector GetRefPoseBoneLocation(USkeletalMesh* Mesh, FName Bone);
+
+	/** Imported bounds of a skeletal mesh (min/max, cm). */
+	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
+	static void GetSkeletalMeshBounds(USkeletalMesh* Mesh, FVector& OutMin, FVector& OutMax);
+
+	/** Save every dirty package (content only). */
+	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
+	static bool SaveAllDirty();
+
+	/**
+	 * Shadow casting / distance-field participation of the LOD0 sections that use the given material slots
+	 * (e.g. pool water: Cycles' water lets shadow rays through, so its surface must not shadow the pool floor).
+	 * Sections stay visible in ray tracing. Rebuilds the mesh if anything changed; returns the number of sections changed.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
+	static int32 SetMaterialSectionsCastShadow(UStaticMesh* Mesh, const TArray<int32>& MaterialIndices, bool bCastShadow);
+
+	/**
+	 * Sets the Lumen card budget (BuildSettings.MaxLumenMeshCards, engine maximum 32) of every source LOD and rebuilds
+	 * the mesh if it changed. Returns true when the mesh was rebuilt. Works in commandlets, where the static mesh
+	 * editor subsystem is unavailable.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
+	static bool SetMaxLumenMeshCards(UStaticMesh* Mesh, int32 Cards);
+};
