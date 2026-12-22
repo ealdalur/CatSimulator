@@ -458,6 +458,7 @@ def _estimate_value(sock, depth=0):
 
 
 NORMALISED = set()
+NESTED_MIX = set()  # materials whose nested shader mix was reduced to its first Principled BSDF (normalise_material)
 BASE_TINT = {}   # material -> linear RGB factor the texture chain applies on average (written as baseColorFactor)
 ALPHA_FIX = {}   # material -> "OPAQUE" | "MASK" for texture alpha that must not export as BLEND
 TRANSLUCENT = {}  # material -> optics of transmissive / translucent surfaces (Manifests/_translucent_materials.json)
@@ -612,9 +613,11 @@ def bake_chain(mat, surf, sock_name, srgb):
         nt.links.new(src, em.inputs["Color"])
         mo = nt.nodes.new("ShaderNodeOutputMaterial")
         nt.links.new(em.outputs[0], mo.inputs["Surface"])
-        for n in nt.nodes:
-            if n.bl_idname == "ShaderNodeOutputMaterial":
-                n.is_active_output = n == mo
+        # only the bake output may remain: Cycles prefers an output targeted at CYCLES over an ALL one whatever
+        # is_active_output says, so the shrub leaves (Cycles + EEVEE outputs) baked their BSDF as black emission
+        for n in [n for n in nt.nodes if n.bl_idname == "ShaderNodeOutputMaterial" and n != mo]:
+            nt.nodes.remove(n)
+        mo.is_active_output = True
         target = bpy.data.images.new("__catsim_bake_target", w, h, alpha=False, float_buffer=True)
         tn = nt.nodes.new("ShaderNodeTexImage")
         tn.image = target
@@ -664,6 +667,35 @@ def bake_chain(mat, surf, sock_name, srgb):
     return True
 
 
+def _cutout_mask(mix):
+    """The image node of a binary cut-out Mix(mask, Transparent, shader): factor 1 shows the shader, so the mask is
+    the alpha. Followed through Reroutes and a Bright/Contrast with Bright 0 (contrast pivots on 0.5, so the 0.5
+    cut-off is unchanged). None when the factor is anything else or the mask has soft edges."""
+    if mix.bl_idname != "ShaderNodeMixShader" or not mix.inputs[0].is_linked or not mix.inputs[1].is_linked \
+            or mix.inputs[1].links[0].from_node.bl_idname != "ShaderNodeBsdfTransparent":
+        return None
+    n = mix.inputs[0].links[0].from_node
+    while n.bl_idname == "NodeReroute" or (n.bl_idname == "ShaderNodeBrightContrast"
+                                           and not n.inputs["Bright"].is_linked and not n.inputs["Contrast"].is_linked
+                                           and abs(n.inputs["Bright"].default_value) < 1e-4
+                                           and n.inputs["Contrast"].default_value > -0.5):
+        s = n.inputs[0] if n.bl_idname == "NodeReroute" else n.inputs["Color"]
+        if not s.is_linked:
+            return None
+        n = s.links[0].from_node
+    if n.bl_idname != "ShaderNodeTexImage" or n.image is None or n.inputs["Vector"].is_linked:
+        return None
+    import numpy as np
+    img = n.image
+    try:
+        px = np.empty(img.size[0] * img.size[1] * img.channels, np.float32)
+        img.pixels.foreach_get(px)
+    except Exception:  # noqa: BLE001
+        return None
+    v = px.reshape(-1, img.channels)[::7, 0]
+    return n if v.size and ((v > 0.1) & (v < 0.9)).mean() < 0.15 else None
+
+
 def normalise_material(mat):
     if mat is None or mat.name in NORMALISED or not mat.use_nodes or not mat.node_tree:
         return
@@ -693,6 +725,30 @@ def normalise_material(mat):
                     nt.links.new(fac_src, inv.inputs[1])
                     nt.links.new(inv.outputs[0], bsdf.inputs["Alpha"])
             nt.links.new(bsdf.outputs[0], out.inputs["Surface"])
+            surf = bsdf
+    if surf.bl_idname in ("ShaderNodeMixShader", "ShaderNodeAddShader"):
+        # Nested shader mixes (the front-yard shrub leaves: Mix(mask, Transparent, Mix(Principled, Translucent)),
+        # car paints, figure hair) are left to the glTF exporter to resolve, and its result depends on the Blender
+        # release: 5.1 takes the first Principled BSDF upstream of the output, 5.2 finds none and writes an empty
+        # material (untextured grey shrubs). Do 5.1's choice here so every release gets a plain Principled. The
+        # translucency mixed around it is dropped, as 5.1's exporter dropped it; an outer Mix(mask, Transparent, ..)
+        # cut-out becomes the Principled's alpha (MASK) - the leaves are rectangular cards, ~57% of each one
+        # outside the leaf, which 5.1 drew as the texture's black surround and 5.2 as a grey sheet.
+        up, stack = set(), [surf]
+        while stack:
+            n = stack.pop()
+            if n in up:
+                continue
+            up.add(n)
+            stack.extend(i.links[0].from_node for i in n.inputs if i.is_linked)
+        bsdf = next((n for n in nt.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled" and n in up), None)
+        if bsdf is not None:
+            mask = _cutout_mask(surf) if not bsdf.inputs["Alpha"].is_linked else None
+            if mask is not None:
+                nt.links.new(mask.outputs["Color"], bsdf.inputs["Alpha"])
+                ALPHA_FIX[mat.name] = "MASK"
+            nt.links.new(bsdf.outputs[0], out.inputs["Surface"])
+            NESTED_MIX.add(mat.name)
             surf = bsdf
     if surf.bl_idname == "ShaderNodeBsdfGlass":
         p = nt.nodes.new("ShaderNodeBsdfPrincipled")
@@ -742,7 +798,7 @@ def normalise_material(mat):
     # in UE (Lumen especially) is lit from the coarse translucency volume - figurines, labels and seats glowed white.
     # Fully opaque textures become OPAQUE, binary cut-outs MASK; only genuinely soft alpha stays BLEND.
     al = surf.inputs["Alpha"]
-    if al.is_linked:
+    if al.is_linked and mat.name not in ALPHA_FIX:
         aimg = _upstream_image(al)
         st = _image_stats(aimg.image) if aimg else None
         if st is not None and al.links[0].from_node == aimg:
@@ -2346,6 +2402,7 @@ def main():
                        maps=[[list(map(list, A)), list(b), nz] for A, b, nz in v["maps"]]))
                        for k, v in sorted(UV_SPECS.items())}), f, indent=1)
     log("chain bakes: %d (Cycles texture-space bakes in %s)" % (len(BAKED_CHAINS), os.path.join(OUT, "Baked")))
+    log("nested shader mixes reduced to a Principled BSDF: %d" % len(NESTED_MIX), json.dumps(sorted(NESTED_MIX)))
     with open(os.path.join(OUT, "Manifests", "_baked_chains.json"), "w") as f:
         json.dump(dict(sorted(BAKED_CHAINS.items())), f, indent=1)
     log("glb material fixes:", json.dumps(dict(MATFIX_STATS)))
