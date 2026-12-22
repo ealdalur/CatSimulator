@@ -63,7 +63,7 @@ Logs go to `tools/logs/`.
 
 | Phase | Entry point | Output |
 |---|---|---|
-| 1. Export | `tools/export_to_unreal.py`, headless Blender | `UnrealCatSim/RawImports/{Hero,Doors,Props,Instances,Sky,Manifests,ViewTransform}` |
+| 1. Export | `tools/export_to_unreal.py`, headless Blender | `UnrealCatSim/RawImports/{Hero,Doors,Props,Instances,Sky,Manifests,ViewTransform}` and `tools/logs/export.log` (the build prints its warning count) |
 | 2. Code | `UnrealCatSim/Source/{CatSimulator,CatSimulatorEditor}` | Compiles with 0 errors and 0 warnings |
 | 3. World | `tools/ue_build_world.py`, `UnrealEditor-Cmd -run=pythonscript` | `/Game/Maps/MainHouse7931` and `tools/logs/ue_build_report.json` |
 | 4–5. Gameplay and audio | C++ runtime module | — |
@@ -72,6 +72,13 @@ Logs go to `tools/logs/`.
 **The source assets are read-only.** The exporter installs a `save_pre` handler that raises an error,
 so `house_replica.blend` can never be written. The world builder only reads `Models/Cats/*.glb` and
 writes nothing outside `UnrealCatSim/Content`.
+
+**Blender releases.** The export is tested with Blender 5.1 and 5.2, whose glTF exporters read materials
+differently: 5.2 flattens each material for EEVEE first. So the exporter hands glTF only plain
+materials: one material output, shared by all render engines, with a Principled BSDF connected
+directly to it. Nested shader mixes and colour chains are reduced or baked first. After each GLB is
+written, a material whose image base colour went missing is logged as a `WARN` line. The build then
+reports a non-zero export warning count instead of producing untextured meshes without a message.
 
 ### Coordinate contract
 

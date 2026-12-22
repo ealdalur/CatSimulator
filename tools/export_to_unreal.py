@@ -459,6 +459,7 @@ def _estimate_value(sock, depth=0):
 
 NORMALISED = set()
 NESTED_MIX = set()  # materials whose nested shader mix was reduced to its first Principled BSDF (normalise_material)
+PRUNED_OUTPUTS = set()  # materials whose other (engine-targeted) material outputs were removed (normalise_material)
 BASE_TINT = {}   # material -> linear RGB factor the texture chain applies on average (written as baseColorFactor)
 ALPHA_FIX = {}   # material -> "OPAQUE" | "MASK" for texture alpha that must not export as BLEND
 TRANSLUCENT = {}  # material -> optics of transmissive / translucent surfaces (Manifests/_translucent_materials.json)
@@ -704,7 +705,19 @@ def normalise_material(mat):
     _strip_bad_images(nt)
     out = next((n for n in nt.nodes if n.bl_idname == "ShaderNodeOutputMaterial" and n.is_active_output), None) \
         or next((n for n in nt.nodes if n.bl_idname == "ShaderNodeOutputMaterial"), None)
-    if out is None or not out.inputs["Surface"].is_linked:
+    if out is None:
+        return
+    # One output for every engine. Blender 5.2's glTF exporter flattens the material for EEVEE
+    # (InlineShaderNodes.from_material), which skips an output targeted at CYCLES only; 5.1 reads the active
+    # output and Cycles (the reference) its CYCLES-targeted one. The shrub leaves carry a CYCLES output and an
+    # EEVEE copy behind a Light Path mix that flattens to an empty surface, so the edits below never reached
+    # 5.2's export (grey shrubs). The kept output is the one 5.1 exported, now targeted at ALL engines.
+    for n in [n for n in nt.nodes if n.bl_idname == "ShaderNodeOutputMaterial" and n != out]:
+        nt.nodes.remove(n)
+        PRUNED_OUTPUTS.add(mat.name)
+    out.target = "ALL"
+    out.is_active_output = True
+    if not out.inputs["Surface"].is_linked:
         return
     surf = out.inputs["Surface"].links[0].from_node
     # Mix(Transparent, Principled) -> Principled with Alpha
@@ -1316,6 +1329,27 @@ def _principled(mat):
 
 
 MATFIX_STATS = defaultdict(int)
+LOST_BASE_TEXTURE = set()  # materials whose image Base Color the glTF exporter did not write (fix_glb_materials)
+
+
+def _base_color_image(mat):
+    """True when the material's surface is a Principled BSDF whose Base Color comes from an image texture."""
+    p = _principled(mat)
+    if p is None or not p.inputs["Base Color"].is_linked:
+        return False
+    out = next((n for n in mat.node_tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output), None)
+    if out is None or not out.inputs["Surface"].is_linked or out.inputs["Surface"].links[0].from_node != p:
+        return False
+    seen, stack = set(), [p.inputs["Base Color"].links[0].from_node]
+    while stack:
+        n = stack.pop()
+        if n in seen:
+            continue
+        seen.add(n)
+        if n.type == "TEX_IMAGE" and n.image is not None:
+            return True
+        stack.extend(i.links[0].from_node for i in n.inputs if i.is_linked)
+    return False
 
 
 def fix_glb_materials(path):
@@ -1336,6 +1370,14 @@ def fix_glb_materials(path):
     for m in j.get("materials", []):
         name = m.get("name", "")
         pbr = m.setdefault("pbrMetallicRoughness", {})
+        # Release guard: the glTF exporter's material reading changes between Blender releases (5.2 flattens
+        # the tree for EEVEE), and a material it cannot read is written untextured without any message. Every
+        # material reaching here was normalised to a plain Principled BSDF, so a lost image Base Color is a bug.
+        if "baseColorTexture" not in pbr and name not in LOST_BASE_TEXTURE \
+                and _base_color_image(bpy.data.materials.get(name)):
+            LOST_BASE_TEXTURE.add(name)
+            log("  WARN base colour texture lost by the glTF exporter (Blender %s): %s in %s"
+                % (bpy.app.version_string, name, os.path.basename(path)))
         tint = BASE_TINT.get(name)
         if tint is not None and "baseColorTexture" in pbr:
             f = pbr.get("baseColorFactor", [1.0, 1.0, 1.0, 1.0])
@@ -2403,6 +2445,7 @@ def main():
                        for k, v in sorted(UV_SPECS.items())}), f, indent=1)
     log("chain bakes: %d (Cycles texture-space bakes in %s)" % (len(BAKED_CHAINS), os.path.join(OUT, "Baked")))
     log("nested shader mixes reduced to a Principled BSDF: %d" % len(NESTED_MIX), json.dumps(sorted(NESTED_MIX)))
+    log("extra material outputs removed: %d" % len(PRUNED_OUTPUTS), json.dumps(sorted(PRUNED_OUTPUTS)))
     with open(os.path.join(OUT, "Manifests", "_baked_chains.json"), "w") as f:
         json.dump(dict(sorted(BAKED_CHAINS.items())), f, indent=1)
     log("glb material fixes:", json.dumps(dict(MATFIX_STATS)))

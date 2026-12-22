@@ -86,6 +86,9 @@ if "%DO_EXPORT%"=="1" (
         echo [build] ERROR: Blender export failed, see tools\logs\export.log
         exit /b 1
     )
+    set "EXPORT_WARN=0"
+    for /f "delims=" %%L in ('findstr /r /c:"^\[export .*WARN" "%LOGDIR%\export.log"') do set /a EXPORT_WARN+=1
+    echo [build] Export finished with !EXPORT_WARN! warning^(s^) - log: tools\logs\export.log
     rem new GLBs must replace the previously imported meshes and materials (see header)
     set "CATSIM_REIMPORT=1"
     echo [build] Fresh export - the world builder will re-import every asset
