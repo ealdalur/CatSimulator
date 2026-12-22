@@ -37,7 +37,7 @@ run_game.bat                 :: /Game/Maps/MainHouse7931 -game -dx12
 
 | Switch | Effect |
 |---|---|
-| `/reexport` | Rerun the Blender export even if `RawImports` already exists. |
+| `/reexport` | Rerun the Blender export even if `RawImports` already exists. Implies `/reimport`, so the new export replaces the previously imported content. |
 | `/noexport` | Never run Blender. |
 | `/reimport` | Re-import every asset through Interchange (`CATSIM_REIMPORT=1`). |
 | `/noworld` | Compile only. |

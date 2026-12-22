@@ -7,7 +7,9 @@ rem                      [/gfxaudit] [/rerender]
 rem
 rem    1. Blender export   tools\export_to_unreal.py  (only when RawImports is missing, or /reexport).
 rem                        Models\House\house_replica.blend is opened read-only and never saved.
-rem    2. UBT              CatSimulatorEditor (+ CatSimulator game target unless /nogame), Win64 Development.
+rem                        A fresh export always implies /reimport: the world builder otherwise keeps the
+rem                        content imported from the previous export and mixes it with the new manifests.
+rem    2. UBT            CatSimulatorEditor (+ CatSimulator game target unless /nogame), Win64 Development.
 rem    3. World builder    tools\ue_build_world.py in UnrealEditor-Cmd (skip with /noworld,
 rem                        force a fresh Interchange import with /reimport).
 rem    4. /test            runs the CatSim.* automation tests.
@@ -84,6 +86,9 @@ if "%DO_EXPORT%"=="1" (
         echo [build] ERROR: Blender export failed, see tools\logs\export.log
         exit /b 1
     )
+    rem new GLBs must replace the previously imported meshes and materials (see header)
+    set "CATSIM_REIMPORT=1"
+    echo [build] Fresh export - the world builder will re-import every asset
 ) else (
     echo [build] RawImports present - skipping Blender export ^(use /reexport to force^)
 )
