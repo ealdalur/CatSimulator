@@ -42,6 +42,8 @@ private:
 
 	void OnMove(const FInputActionValue& V);
 	void OnLook(const FInputActionValue& V);
+	void OnLookKeys(const FInputActionValue& V);
+	void OnLookKeysEnd();
 	void OnSprintStart();
 	void OnSprintStop();
 	void OnJump();
@@ -63,6 +65,7 @@ private:
 	UPROPERTY(Transient) TObjectPtr<UInputMappingContext> IMC_Selection;
 	UPROPERTY(Transient) TObjectPtr<UInputAction> IA_Move;
 	UPROPERTY(Transient) TObjectPtr<UInputAction> IA_Look;
+	UPROPERTY(Transient) TObjectPtr<UInputAction> IA_LookKeys;
 	UPROPERTY(Transient) TObjectPtr<UInputAction> IA_Sprint;
 	UPROPERTY(Transient) TObjectPtr<UInputAction> IA_Jump;
 	UPROPERTY(Transient) TObjectPtr<UInputAction> IA_Crouch;
@@ -87,4 +90,5 @@ private:
 	bool bDemoContext = false;
 	bool bPaused = false;
 	FVector2D PendingMove = FVector2D::ZeroVector;
+	float LookKeysHeld = 0.f; // seconds the arrow-key orbit has been held (speed ramp)
 };

@@ -43,6 +43,7 @@ void ACatPlayerController::BuildInput()
 
 	IA_Move = MakeAction(TEXT("IA_Move"), 2);
 	IA_Look = MakeAction(TEXT("IA_Look"), 2);
+	IA_LookKeys = MakeAction(TEXT("IA_LookKeys"), 2);
 	IA_Sprint = MakeAction(TEXT("IA_Sprint"), 0);
 	IA_Jump = MakeAction(TEXT("IA_Jump"), 0);
 	IA_Crouch = MakeAction(TEXT("IA_Crouch"), 0);
@@ -74,6 +75,15 @@ void ACatPlayerController::BuildInput()
 	IMC_Gameplay->MapKey(IA_Move, EKeys::D);
 	IMC_Gameplay->MapKey(IA_Move, EKeys::A).Modifiers.Add(Negate());
 	IMC_Gameplay->MapKey(IA_Look, EKeys::Mouse2D);
+	// arrow keys orbit the camera like the mouse (laptops without one): X = right, Y = up
+	IMC_Gameplay->MapKey(IA_LookKeys, EKeys::Right);
+	IMC_Gameplay->MapKey(IA_LookKeys, EKeys::Left).Modifiers.Add(Negate());
+	IMC_Gameplay->MapKey(IA_LookKeys, EKeys::Up).Modifiers.Add(Swizzle());
+	{
+		FEnhancedActionKeyMapping& D = IMC_Gameplay->MapKey(IA_LookKeys, EKeys::Down);
+		D.Modifiers.Add(Swizzle());
+		D.Modifiers.Add(Negate());
+	}
 	IMC_Gameplay->MapKey(IA_Sprint, EKeys::LeftShift);
 	IMC_Gameplay->MapKey(IA_Jump, EKeys::SpaceBar);
 	IMC_Gameplay->MapKey(IA_Crouch, EKeys::C);
@@ -108,6 +118,8 @@ void ACatPlayerController::SetupInputComponent()
 	}
 	EIC->BindAction(IA_Move, ETriggerEvent::Triggered, this, &ACatPlayerController::OnMove);
 	EIC->BindAction(IA_Look, ETriggerEvent::Triggered, this, &ACatPlayerController::OnLook);
+	EIC->BindAction(IA_LookKeys, ETriggerEvent::Triggered, this, &ACatPlayerController::OnLookKeys);
+	EIC->BindAction(IA_LookKeys, ETriggerEvent::Completed, this, &ACatPlayerController::OnLookKeysEnd);
 	EIC->BindAction(IA_Sprint, ETriggerEvent::Started, this, &ACatPlayerController::OnSprintStart);
 	EIC->BindAction(IA_Sprint, ETriggerEvent::Completed, this, &ACatPlayerController::OnSprintStop);
 	EIC->BindAction(IA_Jump, ETriggerEvent::Started, this, &ACatPlayerController::OnJump);
@@ -284,6 +296,30 @@ void ACatPlayerController::OnLook(const FInputActionValue& V)
 	const FVector2D In = V.Get<FVector2D>();
 	AddYawInput(In.X);
 	AddPitchInput(-In.Y);
+}
+
+void ACatPlayerController::OnLookKeys(const FInputActionValue& V)
+{
+	// Held arrow keys: a fixed orbit rate in degrees per second (the mouse gives per-frame deltas instead). The
+	// rate ramps from 35% to full over 0.3 s, so a tap nudges the camera and a hold swings it round. Up looks up,
+	// as moving the mouse up does; the camera manager clamps the pitch as for the mouse.
+	if (bPaused || IsLookInputIgnored())
+	{
+		return;
+	}
+	constexpr float YawRate = 120.f, PitchRate = 75.f, RampTime = 0.3f, RampStart = 0.35f;
+	// a frame counts for at most 1/20 s, so a hitch while a key is held does not swing the camera in one jump
+	const float Dt = GetWorld() ? FMath::Min(GetWorld()->GetDeltaSeconds(), 0.05f) : 0.f;
+	LookKeysHeld += Dt;
+	const float Ramp = FMath::Min(1.f, RampStart + (1.f - RampStart) * LookKeysHeld / RampTime);
+	const FVector2D In = V.Get<FVector2D>();
+	RotationInput.Yaw += In.X * YawRate * Ramp * Dt;
+	RotationInput.Pitch += In.Y * PitchRate * Ramp * Dt;
+}
+
+void ACatPlayerController::OnLookKeysEnd()
+{
+	LookKeysHeld = 0.f;
 }
 
 void ACatPlayerController::OnSprintStart()

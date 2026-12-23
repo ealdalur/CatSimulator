@@ -134,7 +134,7 @@ TSharedRef<SWidget> UCatHUDWidget::RebuildWidget()
 	auto Bold = FCoreStyle::GetDefaultFontStyle("Bold", 13);
 	const FText Legend = LOCTEXT("Legend",
 		"WASD  move (camera-relative)      Shift  gallop\n"
-		"Mouse  look      Space  jump / perch / mantle\n"
+		"Mouse / arrows  look      Space  jump / perch / mantle\n"
 		"C  crouch-stalk      LMB  paw swipe (doors, eggs, cats, props)\n"
 		"E  sniff > head-bonk > cuddle  (at speed: tag)\n"
 		"V  dance party      P  photo mode (path tracer, 256 spp)\n"

@@ -28,6 +28,6 @@ public class CatSimulator : ModuleRules
 			"CinematicCamera", "RenderCore", "RHI", "Renderer", "Niagara", "AssetRegistry", "MoviePlayer"
 		});
 
-		PrivateDependencyModuleNames.AddRange(new string[] { "Projects", "ImageWrapper", "ImageCore" });
+		PrivateDependencyModuleNames.AddRange(new string[] { "Projects", "ImageWrapper", "ImageCore", "ApplicationCore" });
 	}
 }

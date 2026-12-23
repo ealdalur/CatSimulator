@@ -36,6 +36,8 @@
 #include "SceneView.h"
 #include <atomic>
 #include "EngineUtils.h"
+#include "InputKeyEventArgs.h"
+#include "GenericPlatform/GenericPlatformInputDeviceMapper.h"
 #include "Engine/PostProcessVolume.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "UObject/UObjectIterator.h"
@@ -1621,6 +1623,58 @@ void ACatVerificationRunner::BuildSteps()
 		}
 		return false;
 	});
+
+	// ---- Arrow keys orbit the camera like the mouse (laptops without one) ----------------------
+	// Real key events through the player input and the gameplay mapping context: Right held 1 s, then Up held 0.6 s.
+	// Expected at 120 / 75 deg/s with the 0.3 s ramp from 35%: about +108 deg yaw, then +45 deg pitch (the ramp
+	// carries over: the action stays triggered when Up is pressed in the frame Right is released).
+	{
+		struct FArrowLook { FRotator Start; float Yaw = 0.f; int32 Phase = 0; };
+		TSharedRef<FArrowLook> AL = MakeShared<FArrowLook>();
+		auto Key = [this](const FKey& K, EInputEvent E)
+		{
+			if (APlayerController* P = PC())
+			{
+				P->InputKey(FInputKeyEventArgs(nullptr, IPlatformInputDeviceMapper::Get().GetDefaultInputDevice(), K, E, FPlatformTime::Cycles64()));
+			}
+		};
+		AddStep(TEXT("gate4_arrow_look"), 10.f, [this, AL, Key]()
+		{
+			AL->Phase = 0;
+			if (APlayerController* P = PC())
+			{
+				P->SetControlRotation(FRotator(-12.f, 0.f, 0.f));
+				AL->Start = P->GetControlRotation();
+			}
+			Key(EKeys::Right, IE_Pressed);
+		}, [this, AL, Key](float T)
+		{
+			APlayerController* P = PC();
+			if (!P)
+			{
+				Record(4, TEXT("arrow_keys_orbit"), false, TEXT("no player controller"));
+				return true;
+			}
+			if (AL->Phase == 0 && T >= 1.0f)
+			{
+				Key(EKeys::Right, IE_Released);
+				AL->Yaw = FRotator::NormalizeAxis(P->GetControlRotation().Yaw - AL->Start.Yaw);
+				Key(EKeys::Up, IE_Pressed);
+				AL->Phase = 1;
+			}
+			else if (AL->Phase == 1 && T >= 1.6f)
+			{
+				Key(EKeys::Up, IE_Released);
+				const float Pitch = FRotator::NormalizeAxis(P->GetControlRotation().Pitch - AL->Start.Pitch);
+				const bool bOk = AL->Yaw > 85.f && AL->Yaw < 130.f && Pitch > 30.f && Pitch < 55.f;
+				Record(4, TEXT("arrow_keys_orbit"), bOk,
+					FString::Printf(TEXT("Right 1.0 s: yaw %+.1f deg (expect ~+108); Up 0.6 s: pitch %+.1f deg (expect ~+45)"), AL->Yaw, Pitch));
+				P->SetControlRotation(AL->Start);
+				return true;
+			}
+			return false;
+		});
+	}
 
 	// ---- Gate 4: 3-cat Easter-egg dance party -------------------------------------------------
 	AddStep(TEXT("gate4_egg_party"), 20.f, [this]()

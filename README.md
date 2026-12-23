@@ -107,7 +107,7 @@ The builder is idempotent. An asset folder that already has content is skipped u
 | Any key / mouse button | Leave the attract mode for the selection stage (not the console, Alt, Windows or volume / media keys) |
 | A/D, ←/→, Tab, 1–3 | Choose a cat on the selection stage |
 | Enter / Space | Confirm the cat |
-| WASD / mouse | Move / look |
+| WASD / mouse or arrow keys | Move / look. The arrow keys orbit the camera like the mouse (for laptops without one). |
 | Shift | Sprint |
 | Space | Jump. Aim at a perch: a ballistic arc with a landing ring is shown. |
 | C | Crouch; lets the cat fit under beds and tables |
