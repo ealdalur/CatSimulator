@@ -29,11 +29,15 @@ import math
 import os
 import re
 import shutil
+import sys
 import time
 
 import unreal
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import material_model as MM  # noqa: E402  (shared with the exporter: tools/material_model.py)
 REPO = os.path.dirname(HERE)
 PROJ = os.path.join(REPO, "UnrealCatSim")
 RAW = os.path.join(PROJ, "RawImports")
@@ -259,20 +263,11 @@ MASTERS = {
     "tuft": ("/Game/FX/M_FurTuft", MK.FUR_TUFT),
     "opaque": ("/Game/Materials/M_OpaqueTextured", MK.OPAQUE_TEXTURED),
     "fabric": ("/Game/Materials/M_FabricSheen", MK.FABRIC_SHEEN),
+    "principled": ("/Game/Materials/M_BlenderPrincipled", MK.PRINCIPLED),
     "sky": ("/Game/Materials/M_SkyDome", MK.SKY_DOME),
     "viewxf": ("/Game/PostProcess/M_CatViewTransform", MK.VIEW_TRANSFORM),
 }
-PHYS = ["WoodLVP", "Tile", "Quartz", "RugPlush", "LawnGrass", "Concrete", "Fabric", "Metal"]
-PHYS_KEYWORDS = [
-    ("LawnGrass", ("grass", "lawn", "turf")),
-    ("RugPlush", ("rug", "carpet", "mat_bath", "doormat")),
-    ("Quartz", ("quartz", "countertop", "counter", "marble", "granite")),
-    ("Tile", ("tile", "ceramic", "porcelain", "grout", "shower_floor")),
-    ("WoodLVP", ("floor", "lvp", "wood", "oak", "walnut", "plank", "stair", "tread", "deck")),
-    ("Fabric", ("fabric", "linen", "cushion", "sofa", "sectional", "duvet", "pillow", "blanket", "bed", "uphol", "velvet", "couch")),
-    ("Metal", ("metal", "steel", "alum", "chrome", "iron", "brass", "nickel", "car", "paint")),
-    ("Concrete", ("concrete", "stucco", "driveway", "paver", "asphalt", "road", "sidewalk", "coping", "plaster", "stone", "brick")),
-]
+PHYS = MM.PHYS
 
 
 def mi_by_path(path):
@@ -332,15 +327,8 @@ def build_masters():
     out = {"mpc": mpc}
     for key, (path, kind) in MASTERS.items():
         out[key] = LIB.build_master_material(kind, path, mpc)
-    # tuned glass variants
-    out["glass_dark"] = LIB.make_instance_from(None, out["glass"], "/Game/Materials/MI_Glass_SmokedTempered")
-    unreal.MaterialEditingLibrary.set_material_instance_vector_parameter_value(out["glass_dark"], "TransmittanceColor", unreal.LinearColor(0.45, 0.47, 0.48, 1))
-    unreal.MaterialEditingLibrary.set_material_instance_scalar_parameter_value(out["glass_dark"], "Opacity", 0.12)
-    out["glass_vehicle"] = LIB.make_instance_from(None, out["glass"], "/Game/Materials/MI_Glass_Vehicle")
-    unreal.MaterialEditingLibrary.set_material_instance_vector_parameter_value(out["glass_vehicle"], "TransmittanceColor", unreal.LinearColor(0.32, 0.35, 0.36, 1))
-    unreal.MaterialEditingLibrary.set_material_instance_scalar_parameter_value(out["glass_vehicle"], "Opacity", 0.18)
-    # Frosted exterior window panes (Glass_Frosted, only on house windows): Cycles' Translucent BSDF makes them a
-    # bright daylight-lit sheet from indoors (Cam_20: median radiance 0.86 in Blender units), which neither UE
+    # Diffusing panes (rough transmission + a Translucent lobe; the parent of those Blender materials' instances):
+    # Cycles' Translucent BSDF makes them a bright daylight-lit sheet from indoors (Cam_20: median radiance 0.86 in Blender units), which neither UE
     # renderer can transmit; the static-lighting stand-in is the master's outward-only DaylightGlow emissive.
     out["frosted_window"] = LIB.make_instance_from(None, out["frosted"], "/Game/Materials/MI_Glass_FrostedWindow")
     MEL = unreal.MaterialEditingLibrary
@@ -356,8 +344,7 @@ def build_masters():
         MEL.set_material_instance_vector_parameter_value(out["frosted_window"], "HouseCenter", unreal.LinearColor(hc[0], hc[1], hc[2], 0))
     except Exception as e:  # noqa: BLE001
         warn("frosted window: no shell bbox (%s), default HouseCenter kept" % e)
-    for m in ("glass_dark", "glass_vehicle", "frosted_window"):
-        unreal.MaterialEditingLibrary.update_material_instance(out[m])
+    unreal.MaterialEditingLibrary.update_material_instance(out["frosted_window"])
     out["viewxf_mi"] = build_view_transform(out["viewxf"])
     phys = {}
     for n in PHYS:
@@ -378,8 +365,6 @@ def load_masters():
     out = {"mpc": mi_by_path("/Game/World/MPC_CatWorld")}
     for key, (path, _kind) in MASTERS.items():
         out[key] = mi_by_path(path)
-    out["glass_dark"] = mi_by_path("/Game/Materials/MI_Glass_SmokedTempered")
-    out["glass_vehicle"] = mi_by_path("/Game/Materials/MI_Glass_Vehicle")
     out["frosted_window"] = mi_by_path("/Game/Materials/MI_Glass_FrostedWindow")
     out["viewxf_mi"] = mi_by_path("/Game/PostProcess/MI_CatViewTransform")
     out["phys"] = {n: mi_by_path("/Game/Physics/PM_%s" % n) for n in PHYS}
@@ -420,6 +405,7 @@ def read_glb_materials(path):
             "specular": ext.get("KHR_materials_specular", {}).get("specularFactor", 1.0),
             "clearcoat": ext.get("KHR_materials_clearcoat", {}).get("clearcoatFactor"),
             "clearcoat_roughness": ext.get("KHR_materials_clearcoat", {}).get("clearcoatRoughnessFactor"),
+            "sheen": ext.get("KHR_materials_sheen"),
         }
         out[m.get("name")] = d
     return out
@@ -499,23 +485,20 @@ def build_cats(M):
         REPORT["alignment"]["skeleton_" + name] = shared.get_path_name() if shared else None
         anims = assets_in(dest, unreal.AnimSequence)
         gltf_mats = read_glb_materials(os.path.join(CATS_SRC, src_name + ".glb"))
-        # --- materials: Cloth coat (Cheezit/Oreo) / Specular 0.12 coat (Tokoyami), ClearCoat eye
+        # --- materials, routed by the glTF material data: sheen -> Cloth, clearcoat -> ClearCoat, else textured lit
         mats = list(skm.get_editor_property("materials"))
         for i, sm in enumerate(mats):
             src = sm.get_editor_property("material_interface")
             slot = str(sm.get_editor_property("material_slot_name"))
-            low = slot.lower()
-            parent = None
-            if "coat" in low:
-                parent = M["coatspec"] if name == "Tokoyami" else M["cloth"]
-            elif "eye" in low:
-                parent = M["eye"]
-            elif "whisker" in low:
-                parent = M["opaque"]
-            if parent is None or src is None:
+            g = gltf_mats.get(slot) or (gltf_mats.get(src.get_name()) if src else None)
+            if g is None or src is None:
+                warn("%s: slot %s has no glTF material" % (name, slot))
                 continue
+            # untextured (whiskers: a constant colour) -> plain textured-lit master, as the earlier builds routed them
+            parent = (M["cloth"] if g["sheen"] is not None else M["eye"] if g["clearcoat"] is not None
+                      else M["coatspec"] if g["base_tex"] else M["opaque"])
             mi = LIB.make_instance_from(src, parent, "%s/MI_%s" % (dest, slot))
-            apply_gltf_material(mi, gltf_mats.get(slot) or gltf_mats.get(src.get_name()), dest, name)
+            apply_gltf_material(mi, g, dest, name)
             unreal.MaterialEditingLibrary.update_material_instance(mi)
             sm.set_editor_property("material_interface", mi)
             mats[i] = sm
@@ -560,223 +543,10 @@ def _matkey(name):
     return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
 
 
-_TRANSLUCENT = None
-_SHEEN = None
-_GLB_CACHE = {}
-
-
-def sheen_params(name):
-    global _SHEEN
-    if _SHEEN is None:
-        try:
-            _SHEEN = {_matkey(k): v for k, v in load_manifest("_translucent_materials.json").get("sheen", {}).items()}
-        except (OSError, ValueError):
-            _SHEEN = {}
-    return _SHEEN.get(_matkey(name))
-
-
-def gltf_material_for(sm, slot):
-    """(glTF material dict, import folder) for a mesh slot, from the GLB the mesh's folder was imported from."""
-    path = sm.get_path_name()
-    for dest, src in sorted(IMPORT_SOURCES.items(), key=lambda kv: -len(kv[0])):
-        if path.startswith(dest + "/") and src.lower().endswith(".glb"):
-            if src not in _GLB_CACHE:
-                _GLB_CACHE[src] = {_matkey(k): v for k, v in read_glb_materials(src).items() if k}
-            return _GLB_CACHE[src].get(_matkey(slot)), dest
-    return None, None
-
-
-def fabric_instance_for(sm, slot, src_mat, M, sp):
-    """FabricSheen instance: glTF base/normal/roughness + Cycles sheen profile fitted to the furnace test
-    (roughness 0.5: K 0.69, P 2.16; roughness 0.3: K 0.73, P 5.06; linear in between)."""
-    g, dest = gltf_material_for(sm, slot)
-    if g is None:
-        return None
-    path = "/Game/Materials/Fabric/MI_" + re.sub(r"[^A-Za-z0-9_]", "_", slot)[:60]
-    mi = LIB.make_instance_from(src_mat, M["fabric"], path)
-    apply_gltf_material(mi, g, dest, "fabric")
-    r = max(0.1, min(1.0, float(sp.get("roughness", 0.5))))
-    MEL = unreal.MaterialEditingLibrary
-    MEL.set_material_instance_scalar_parameter_value(mi, "SheenWeight", float(sp["weight"]))
-    t = sp.get("tint", [1, 1, 1])
-    MEL.set_material_instance_vector_parameter_value(mi, "SheenColor", unreal.LinearColor(t[0], t[1], t[2], 1.0))
-    MEL.set_material_instance_scalar_parameter_value(mi, "SheenK", max(0.3, min(1.0, 0.69 + (0.5 - r) * 0.2)))
-    MEL.set_material_instance_scalar_parameter_value(mi, "SheenP", max(1.2, min(8.0, 2.16 + (0.5 - r) * 14.5)))
-    MEL.update_material_instance(mi)
-    REPORT["counts"]["fabric_sheen_instances"] = REPORT["counts"].get("fabric_sheen_instances", 0) + 1
-    return mi
-
-
-def translucent_optics(name):
-    """Blender optics (transmission, alpha, roughness, base) recorded by the exporter for this material, or None."""
-    global _TRANSLUCENT
-    if _TRANSLUCENT is None:
-        try:
-            _TRANSLUCENT = {_matkey(k): v for k, v in load_manifest("_translucent_materials.json")["translucent"].items()}
-        except (OSError, KeyError, ValueError):
-            warn("no _translucent_materials.json manifest; glass routing falls back to names only")
-            _TRANSLUCENT = {}
-    return _TRANSLUCENT.get(_matkey(name))
-
-
-_LIGHT_PATH = None
-_LIGHT_PATH_MI = {}
-
-
-def light_path_transparency(name):
-    """Cycles light-path transparency of this material ({rays, color}; exporter step 'lightpath') or None."""
-    global _LIGHT_PATH
-    if _LIGHT_PATH is None:
-        try:
-            _LIGHT_PATH = {_matkey(k): v for k, v in load_manifest("_translucent_materials.json").get("light_path_transparent", {}).items()}
-        except (OSError, KeyError, ValueError):
-            _LIGHT_PATH = {}
-        if not _LIGHT_PATH:
-            warn("no light_path_transparent entries in _translucent_materials.json (run the exporter's lightpath step)")
-    return _LIGHT_PATH.get(_matkey(name))
-
-
-def with_light_path(g, name, M):
-    """The glass instance for a Blender material that uses Cycles' light-path trick (shadow / diffuse rays see a
-    Transparent BSDF): a child of the routed glass instance with the master's LightPath* parameters set, so the
-    path tracer passes sunlight and bounce light through those panes like Cycles does."""
-    lp = light_path_transparency(name)
-    if lp is None or g is None or g == M.get("water"):
-        return g
-    sh, df = "Is Shadow Ray" in lp["rays"], "Is Diffuse Ray" in lp["rays"]
-    if not (sh or df):
-        return g
-    c = [max(0.0, min(1.0, x)) for x in lp["color"][:3]]
-    key = (g.get_path_name(), sh, df, tuple(round(x, 3) for x in c))
-    if key not in _LIGHT_PATH_MI:
-        path = "/Game/Materials/Glass/%s_LP%s%s_%03d%03d%03d" % (g.get_name(), "S" if sh else "", "D" if df else "", *[int(round(x * 1000)) % 1000 for x in c])
-        mi = LIB.make_instance_from(None, g, path)
-        MEL = unreal.MaterialEditingLibrary
-        MEL.set_material_instance_scalar_parameter_value(mi, "LightPathShadowTransparent", 1.0 if sh else 0.0)
-        MEL.set_material_instance_scalar_parameter_value(mi, "LightPathDiffuseTransparent", 1.0 if df else 0.0)
-        MEL.set_material_instance_vector_parameter_value(mi, "LightPathTransparentColor", unreal.LinearColor(c[0], c[1], c[2], 1.0))
-        MEL.update_material_instance(mi)
-        REPORT["counts"]["light_path_glass_instances"] = REPORT["counts"].get("light_path_glass_instances", 0) + 1
-        log("  light-path glass:", name, "->", path, lp["rays"], c)
-        _LIGHT_PATH_MI[key] = mi
-        if g == M.get("frosted_window") and M.get("frosted_pt") is not None:
-            # path-tracer twin (UCatGraphicsSubsystem swaps "<MI>_PT" in for Mode 1): a pane lit by the real
-            # outdoor light through Lambertian transmission instead of the Lumen-side DaylightGlow constant
-            tw = LIB.make_instance_from(None, M["frosted_pt"], path + "_PT")
-            MEL.update_material_instance(tw)
-            log("  frosted pane path-tracer twin:", path + "_PT")
-    return _LIGHT_PATH_MI[key]
-
-
-_OPAQUE = None
-
-
-def is_known_opaque(name):
-    """True when the exporter saw a plain opaque Principled surface (name rules must not turn it into glass)."""
-    global _OPAQUE
-    if _OPAQUE is None:
-        try:
-            _OPAQUE = {_matkey(k) for k in load_manifest("_translucent_materials.json").get("opaque", [])}
-        except (OSError, KeyError, ValueError):
-            _OPAQUE = set()
-    return _matkey(name) in _OPAQUE
-
-
-def is_light_lens(name):
-    """Coloured vehicle light lenses keep their Interchange material. Whole-token match: 'tempered' is not 'red'."""
-    tok = set(_matkey(name).split("_"))
-    return bool(tok & {"red", "orange", "amber", "indicator", "indicators", "tail", "taillight", "lens", "turnsignal"}) \
-        or any(k in _matkey(name) for k in ("headlight", "backlight", "back_light", "turn_signal"))
-
-
-def glass_material_for(name, M):
-    low = name.lower()
-    if low in ("pool_water",) or ("pool" in low and "water" in low and "line" not in low):
-        return M["water"]
-    if is_known_opaque(name):
-        return None
-    if "glass_frosted" in low and M.get("frosted_window") is not None:
-        return M["frosted_window"]
-    if "frosted" in low:
-        return M["frosted"]
-    if "smoked" in low:
-        return M["glass_dark"]
-    opt = translucent_optics(name)
-    if opt is not None and not is_light_lens(name):
-        # route by optics: glTF transmission/BLEND left as Interchange translucency is lit by Lumen's translucency
-        # volume and reads as self-lit (bulb covers, soap bottles, acrylic, shelves, mesh screens)
-        b = opt["base"]
-        lum = 0.2126 * b[0] + 0.7152 * b[1] + 0.0722 * b[2]
-        if opt["transmission"] > 0.3:
-            parent = M["frosted"] if opt["roughness"] >= 0.25 else (M["glass_dark"] if lum < 0.05 else M["glass"])
-            if max(b) - min(b) > 0.15 and lum >= 0.05:
-                # coloured glass (cobalt bottles, tinted acrylic): its own instance transmitting the Blender colour
-                mi = LIB.make_instance_from(None, parent, "/Game/Materials/Glass/MI_" + re.sub(r"[^A-Za-z0-9_]", "_", name)[:60])
-                MEL = unreal.MaterialEditingLibrary
-                MEL.set_material_instance_vector_parameter_value(mi, "TransmittanceColor", unreal.LinearColor(b[0], b[1], b[2], 1.0))
-                MEL.update_material_instance(mi)
-                return mi
-            return parent
-        return M["frosted"] if opt["alpha"] < 0.6 or opt["roughness"] >= 0.25 else M["glass_dark"]
-    if "glass" in low or "window" in low or "windshield" in low:
-        return None if is_light_lens(name) else M["glass"]
-    return None
-
-
-_VEH_GLASS = {}
-
-
-def vehicle_glass_for(name, M):
-    """Vehicle windows: Cycles tints transmission by the base colour per surface, and the templates range from
-    near-clear (0.8-1.0) to privacy glass (0.1). One instance per Blender material carries that tint; the fixed
-    MI_Glass_Vehicle (0.32) remains for windows without recorded optics."""
-    if name in _VEH_GLASS:
-        return _VEH_GLASS[name]
-    opt = translucent_optics(name)
-    if opt is None:
-        return M["glass_vehicle"]
-    t = [max(0.02, min(1.0, c)) for c in opt["base"][:3]]
-    mi = LIB.make_instance_from(None, M["glass"], "/Game/Materials/Glass/MI_Veh_" + re.sub(r"[^A-Za-z0-9_]", "_", name)[:60])
-    MEL = unreal.MaterialEditingLibrary
-    MEL.set_material_instance_vector_parameter_value(mi, "TransmittanceColor", unreal.LinearColor(t[0], t[1], t[2], 1.0))
-    MEL.update_material_instance(mi)
-    REPORT["counts"]["vehicle_glass_instances"] = REPORT["counts"].get("vehicle_glass_instances", 0) + 1
-    _VEH_GLASS[name] = mi
-    return mi
-
-
-def apply_phys(mat_iface, M):
-    if mat_iface is None:
-        return
-    low = mat_iface.get_name().lower()
-    for pm_name, keys in PHYS_KEYWORDS:
-        if any(k in low for k in keys):
-            pm = M["phys"].get(pm_name)
-            if pm is not None and isinstance(mat_iface, (unreal.MaterialInstanceConstant, unreal.Material)):
-                try:
-                    mat_iface.set_editor_property("phys_material", pm)
-                except Exception:  # noqa: BLE001
-                    pass
-            return
-
-
 def is_body_paint(name):
     """Same rule as the exporter: strip the template '_paint_<hex>' suffix, then require 'car paint'."""
     base = re.sub(r"_paint_[0-9A-Fa-f]{6}$", "", name)
     return re.search(r"car\s*paint", base, re.I) is not None
-
-
-def original_slot_material(sm, slot, current):
-    """The Interchange-imported material for a slot (<mesh root>/Materials/<slot>), so a rebuild without reimport
-    derives instances from the glTF source rather than from the instance it already assigned."""
-    parts = sm.get_path_name().split(".")[0].split("/")
-    for depth in range(len(parts) - 1, 2, -1):
-        cand = "/".join(parts[:depth]) + "/Materials/" + slot
-        if unreal.EditorAssetLibrary.does_asset_exist(cand):
-            m = unreal.EditorAssetLibrary.load_asset(cand)
-            if m is not None:
-                return m
-    return current
 
 
 LUMEN_CARDS = 32  # engine maximum (MeshCardRepresentation MaxCardsPerMesh); the default 12 left surface-cache holes
@@ -792,64 +562,237 @@ def set_lumen_cards(sm, cards=LUMEN_CARDS):
     return 0
 
 
+# ------------------------------------------------------------------------------------------------
+# Materials from Manifests/_materials.json (the exporter's reading of the Blender node trees)
+#
+# Every mesh slot gets a material instance built from the Blender material's own data. The master and its
+# settings follow from the shading properties alone - which lobes the camera ray sees (Principled, Translucent,
+# Transparent, Glass, Glossy, Emission), their weights and masks, transmission / roughness / sheen / coat / alpha,
+# the volume, and what shadow and bounce rays see (Cycles Light Path tricks). Names are never interpreted.
+# ------------------------------------------------------------------------------------------------
+_MATS = None
+_TEX = {}
+_BMI = {}
+_NO_DESC = set()
+MAT_REPORT = {}
+PHYS_REPORT = []
+TEX_DIR = "/Game/Textures/Blender"
+BMI_DIR = "/Game/Materials/Blender"
+
+
+def mat_manifest():
+    global _MATS
+    if _MATS is None:
+        try:
+            d = load_manifest("_materials.json")
+        except (OSError, ValueError) as e:
+            warn("no _materials.json (%s): run the exporter; meshes keep their Interchange materials" % e)
+            d = {"materials": {}, "textures": {}}
+        d["by_key"] = {}
+        for k, v in d["materials"].items():
+            d["by_key"].setdefault(_matkey(k), (k, v))
+        _MATS = d
+    return _MATS
+
+
+def material_desc(slot_name):
+    """(Blender material name, description) for a mesh slot name (Interchange keeps the glTF material name)."""
+    m = mat_manifest()
+    for n in (slot_name, strip_prefix(slot_name)):
+        if n in m["materials"]:
+            return n, m["materials"][n]
+    return m["by_key"].get(_matkey(strip_prefix(slot_name)), (None, None))
+
+
+def texture_asset(tid, role, extension=None, interpolation=None):
+    """UE texture for a _materials.json texture id. role: color (sRGB) | data (linear) | normal. The exporter already
+    wrote a file whose encoding matches the role (Cycles' decode applied), so only the asset flags differ."""
+    t = mat_manifest()["textures"].get(tid)
+    if t is None:
+        return None
+    srgb, normal = role == "color", role == "normal"
+    key = (t["file"], srgb, normal)
+    if key in _TEX:
+        return _TEX[key]
+    stem = os.path.splitext(os.path.basename(t["file"]))[0]
+    name = "T_" + re.sub(r"[^A-Za-z0-9_]", "_", stem)[:80] + ("" if srgb else "_L") + ("_N" if normal else "")
+    path = TEX_DIR + "/" + name
+    tex = None if REIMPORT else mi_by_path(path)
+    if tex is None:
+        src = os.path.join(RAW, t["file"])
+        if not os.path.isfile(src):
+            warn("texture file missing: %s" % t["file"])
+            _TEX[key] = None
+            return None
+        task = unreal.AssetImportTask()
+        task.set_editor_property("filename", src)
+        task.set_editor_property("destination_path", TEX_DIR)
+        task.set_editor_property("destination_name", name)
+        task.set_editor_property("automated", True)
+        task.set_editor_property("replace_existing", True)
+        task.set_editor_property("save", False)
+        ASSET_TOOLS.import_asset_tasks([task])
+        tex = mi_by_path(path)
+        if tex is None:
+            warn("texture import failed: %s" % t["file"])
+            _TEX[key] = None
+            return None
+        REPORT["counts"]["textures_imported"] = REPORT["counts"].get("textures_imported", 0) + 1
+    want = dict(srgb=srgb, flip_green_channel=normal,
+                compression_settings=unreal.TextureCompressionSettings.TC_NORMALMAP if normal else (
+                    unreal.TextureCompressionSettings.TC_DEFAULT if srgb else unreal.TextureCompressionSettings.TC_MASKS))
+    if extension in ("EXTEND", "CLIP"):
+        want.update(address_x=unreal.TextureAddress.TA_CLAMP, address_y=unreal.TextureAddress.TA_CLAMP)
+    if interpolation == "Closest":
+        want["filter"] = unreal.TextureFilter.TF_NEAREST
+    changed = False
+    for k, v in want.items():
+        if tex.get_editor_property(k) != v:
+            tex.set_editor_property(k, v)
+            changed = True
+    if changed:
+        EAL.save_loaded_asset(tex)
+    _TEX[key] = tex
+    return tex
+
+
+def _ue_value(v):
+    return unreal.LinearColor(*(list(v) + [1.0] * 4)[:4]) if isinstance(v, (list, tuple)) else float(v)
+
+
+def apply_params(mi, spec_part, what):
+    """Set scalar / vector / texture / switch parameters of an instance from a material_model spec (or twin)."""
+    MEL = unreal.MaterialEditingLibrary
+    for k, v in (spec_part.get("scalar") or {}).items():
+        MEL.set_material_instance_scalar_parameter_value(mi, k, float(v))
+    for k, v in (spec_part.get("vector") or {}).items():
+        MEL.set_material_instance_vector_parameter_value(mi, k, _ue_value(v))
+    for k, t in (spec_part.get("texture") or {}).items():
+        tex = texture_asset(t["tid"], t["role"], t.get("extension"), t.get("interpolation"))
+        if tex is None:
+            warn("%s: texture %s for %s unavailable" % (what, t["tid"], k))
+            continue
+        MEL.set_material_instance_texture_parameter_value(mi, k, tex)
+    for k, v in (spec_part.get("switch") or {}).items():
+        MEL.set_material_instance_static_switch_parameter_value(mi, k, bool(v))
+
+
+MASTER_KEY = {"water": "water", "glass": "glass", "frosted": "frosted", "frosted_diffusing": "frosted_window",
+              "translucent_sheet": "foliage", "fabric": "fabric", "principled": "principled"}
+
+
+def blender_material(name, desc, M, vehicle=False):
+    """The material instance for a Blender material (one per material and context, cached). Returns (instance, info).
+    vehicle: the slot is on a vehicle mesh (material_model: vehicle glass calibration)."""
+    if (name, vehicle) in _BMI:
+        return _BMI[(name, vehicle)]
+    import zlib
+    # Emission in the sun's units (SUN_LUX / sun strength, ~2760x): Blender radiance 1 = a white wall under a sun of
+    # strength pi, as Cycles renders it (the glTF import of the earlier builds kept 1x, which left the lamps unlit)
+    k = SUN_LUX / load_manifest("lighting_manifest.json")["sun"]["strength_w_m2"]
+    spec = MM.material_spec(name, desc, mat_manifest()["textures"], k, vehicle)
+    tag = name + ("|vehicle" if vehicle else "")
+    if spec.master == "imported":
+        # keep the mesh's own imported material (see material_model.material_spec, HYBRID notes)
+        info = dict(spec.as_dict(), path=None, two_sided=spec.two_sided, vehicle=vehicle)
+        MAT_REPORT[tag] = info
+        PHYS_REPORT.append(spec.phys_info)
+        REPORT["counts"]["blender_mi_imported"] = REPORT["counts"].get("blender_mi_imported", 0) + 1
+        _BMI[(name, vehicle)] = (None, info)
+        return _BMI[(name, vehicle)]
+    path = "%s/MI_%s_%08x" % (BMI_DIR, re.sub(r"[^A-Za-z0-9_]", "_", name)[:50], zlib.crc32(tag.encode("utf-8")))
+    mi = LIB.make_instance_from(None, M[MASTER_KEY[spec.master]], path)
+    apply_params(mi, spec.as_dict(), name)
+    if spec.overrides:
+        o = spec.overrides
+        LIB.set_instance_overrides(mi, getattr(unreal.BlendMode, "BLEND_" + o["blend"]).value, o["two_sided"],
+                                   getattr(unreal.MaterialShadingModel, "MSM_" + o["shading"]).value, o["clip"])
+    else:
+        # a surface Blender draws from both sides (no backface culling) on the one-sided fabric master: only the
+        # two-sided override, as the earlier builds took it from the glTF doubleSided flag (the other masters were
+        # instanced without a source and keep their own sidedness). Written either way: re-instancing an existing
+        # asset keeps its base property overrides.
+        both = spec.master == "fabric" and spec.two_sided
+        bpo = mi.get_editor_property("base_property_overrides")
+        bpo.set_editor_property("override_two_sided", both)
+        bpo.set_editor_property("two_sided", both)
+        mi.set_editor_property("base_property_overrides", bpo)
+    if spec.twin is not None and M.get("frosted_pt") is not None:
+        # path-tracer twin (UCatGraphicsSubsystem swaps "<MI>_PT" in for path-traced captures)
+        twin = LIB.make_instance_from(None, M["frosted_pt"], path + "_PT")
+        apply_params(twin, spec.twin, name + " (PT twin)")
+        unreal.MaterialEditingLibrary.update_material_instance(twin)
+    unreal.MaterialEditingLibrary.update_material_instance(mi)
+    pm = M["phys"].get(spec.phys) if spec.phys else None
+    if pm is not None:
+        try:
+            mi.set_editor_property("phys_material", pm)
+        except Exception:  # noqa: BLE001
+            pass
+    info = dict(spec.as_dict(), path=path, two_sided=spec.two_sided, vehicle=vehicle)
+    MAT_REPORT[tag] = info
+    PHYS_REPORT.append(spec.phys_info)
+    REPORT["counts"]["blender_mi_" + spec.master] = REPORT["counts"].get("blender_mi_" + spec.master, 0) + 1
+    _BMI[(name, vehicle)] = (mi, info)
+    return _BMI[(name, vehicle)]
+
+
+def original_slot_material(sm, slot, current):
+    """The Interchange-imported material for a slot (<mesh root>/Materials/<slot>), so a rebuild without reimport
+    restores it after an earlier build assigned an instance."""
+    parts = sm.get_path_name().split(".")[0].split("/")
+    for depth in range(len(parts) - 1, 2, -1):
+        cand = "/".join(parts[:depth]) + "/Materials/" + slot
+        if EAL.does_asset_exist(cand):
+            m = EAL.load_asset(cand)
+            if m is not None:
+                return m
+    return current
+
+
 def remap_mesh_materials(sm, M, vehicle_paint_names=None):
+    """Assign every slot the instance built from its Blender material description (_materials.json)."""
     changed = 0
-    water = []
+    no_shadow = []
     for i, st in enumerate(sm.get_editor_property("static_materials")):
         mi = st.get_editor_property("material_interface")
         slot = str(st.get_editor_property("material_slot_name"))
-        names = [slot] + ([mi.get_name()] if mi else [])
         new = None
-        for n in names:
-            if vehicle_paint_names and any(p.lower() in n.lower() for p in vehicle_paint_names):
-                new = M["paint"]
-                break
-            if "curtain_bath1" in n.lower() or "showercurtain" in n.lower():
-                src = original_slot_material(sm, slot, mi)
-                new = LIB.make_instance_from(src, M["foliage"], "/Game/Materials/MI_Bath1_ShowerCurtain_Full")
-                # Cycles light path: shadow + diffuse rays see a Transparent BSDF (0.74) - the master cuts those
-                # path-tracer rays out stochastically with this probability (both ray types share one fraction)
-                lp = light_path_transparency(strip_prefix(n)) or light_path_transparency(slot)
-                if lp and {"Is Shadow Ray", "Is Diffuse Ray"} & set(lp["rays"]):
-                    t = sum(max(0.0, min(1.0, x)) for x in lp["color"][:3]) / 3.0
-                    unreal.MaterialEditingLibrary.set_material_instance_scalar_parameter_value(new, "LightPathTransparent", t)
-                    log("  shower curtain light path:", lp["rays"], "transparent %.3f" % t)
-                if lp and "translucent_weight" in lp:
-                    # camera-ray Mix(Principled, Translucent): reflection / transmission split of the print
-                    unreal.MaterialEditingLibrary.set_material_instance_scalar_parameter_value(new, "TranslucentWeight", lp["translucent_weight"])
-                    log("  shower curtain translucent weight %.3f" % lp["translucent_weight"])
-                else:
-                    warn("shower curtain: no translucent_weight in the light-path manifest (rerun the exporter lightpath step)")
-                unreal.MaterialEditingLibrary.update_material_instance(new)
-                tex = unreal.MaterialEditingLibrary.get_material_instance_texture_parameter_value(new, "BaseColorTex")
-                log("  shower curtain:", sm.get_name(), "slot", slot, "from", src.get_path_name() if src else None, "tex", tex.get_name() if tex else None)
-                if tex is None:
-                    warn("shower curtain lost its print texture (%s)" % sm.get_name())
-                break
-            g = glass_material_for(strip_prefix(n), M)
-            if g is not None:
-                if vehicle_paint_names is not None and g == M["glass"]:
-                    g = vehicle_glass_for(strip_prefix(n), M)
-                new = with_light_path(g, strip_prefix(n), M)
-                break
-            sp = sheen_params(strip_prefix(n))
-            if sp is not None and n == slot:
-                # Interchange maps glTF sheen to UE Cloth, ~10x Cycles' face-on sheen (washed-out fabrics)
-                new = fabric_instance_for(sm, slot, original_slot_material(sm, slot, mi), M, sp)
-                if new is not None:
-                    break
+        if vehicle_paint_names and any(p.lower() in slot.lower() for p in vehicle_paint_names):
+            new = M["paint"]
+        else:
+            name, desc = material_desc(slot)
+            if desc is None and mi is not None:
+                name, desc = material_desc(mi.get_name())
+            if desc is not None:
+                new, info = blender_material(name, desc, M, vehicle_paint_names is not None)
+                if new is None:
+                    new = original_slot_material(sm, slot, mi)
+                if info.get("no_shadow"):
+                    no_shadow.append(i)
+            elif slot not in _NO_DESC:
+                _NO_DESC.add(slot)
+                warn("no _materials.json entry for slot %s (%s): Interchange material kept" % (slot, sm.get_name()))
         if new is not None and new != mi:
             sm.set_material(i, new)
             changed += 1
-        else:
-            apply_phys(mi, M)
-        if new is not None and new == M["water"]:
-            water.append(i)
-    if water:
-        # Cycles' Pool_Water passes shadow rays (Light Path mix to Transparent): the surface must not shadow the pool
-        n = LIB.set_material_sections_cast_shadow(sm, water, False)
-        log("  water sections without shadow:", sm.get_name(), water, "changed", n)
+    if no_shadow:
+        # shadow rays pass these surfaces in Cycles (Light Path -> Transparent): no raster shadow either
+        n = LIB.set_material_sections_cast_shadow(sm, no_shadow, False)
+        log("  sections without shadow:", sm.get_name(), no_shadow, "changed", n)
     return changed
+
+
+def write_material_reports():
+    with open(os.path.join(LOG_DIR, "ue_material_report.json"), "w", encoding="utf-8") as f:
+        json.dump(dict(sorted(MAT_REPORT.items())), f, indent=1)
+    diff = [r for r in PHYS_REPORT if r["differs_from_name"]]
+    with open(os.path.join(LOG_DIR, "physics_surface_report.json"), "w", encoding="utf-8") as f:
+        json.dump(dict(total=len(PHYS_REPORT), differs_from_name=len(diff), by_how={
+            h: sum(1 for r in PHYS_REPORT if r["how"].split(" (")[0] == h) for h in ("data", "data + name tie-break")},
+            disagreements=diff, all=PHYS_REPORT), f, indent=1)
+    log("materials from _materials.json: %d instances; physics surfaces: %d, %d differ from the name keywords"
+        % (len(MAT_REPORT), len(PHYS_REPORT), len(diff)))
 
 
 def check_bounds(sm, mn, mx, tag):
@@ -1399,6 +1342,7 @@ def main():
         build_cats(M)
     if "world" in STEPS:
         build_world(M)
+        write_material_reports()
     if "collision" in STEPS:
         build_collision()
     if "level" in STEPS:

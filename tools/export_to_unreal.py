@@ -35,6 +35,9 @@ import struct
 import sys
 import time
 from collections import defaultdict
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import material_model as MM  # noqa: E402  (shared with the world builder: tools/material_model.py)
 from mathutils import Matrix, Vector
 
 # ----------------------------------------------------------------------------------------------
@@ -101,8 +104,6 @@ HERO_ZONES = {
 }
 NEIGHBOR_COLLECTION = "01_Neighborhood_And_Street"
 
-GLASS_MAT_RE = re.compile(r"(glass|water)", re.I)
-GLASS_EXCLUDE_RE = re.compile(r"(fiberglass|glasses_frame)", re.I)
 BLADES_RE = re.compile(r"_Blades3D$")
 VEHICLE_TPL_RE = re.compile(r"^(NV_Tpl_|Tpl_car_)")
 
@@ -345,54 +346,66 @@ def _blend(mode, a, b, f):
     return a + f * (b - a)  # MIX, OVERLAY, SOFT_LIGHT... ~ linear blend
 
 
-def _estimate_color(sock, depth=0):
-    """Approximate constant RGBA for a colour chain (procedural textures ~ mid value, images ~ their mean)."""
-    if not sock.is_linked or depth > 8:
-        v = sock.default_value
+def _src_value(sock, gpath):
+    """(from_socket, gpath) feeding sock, or (None, value) for an unlinked / unresolved one (see _resolve)."""
+    k, s, gp = _resolve(sock, gpath)
+    if k == "link":
+        return s, gp
+    if s is None:
+        return None, 0.0
+    return None, s.default_value
+
+
+def _estimate_color(sock, depth=0, gpath=()):
+    """Approximate constant RGBA for a colour chain (procedural textures ~ mid value, images ~ their mean).
+    Follows reroutes, muted nodes and node groups."""
+    fs, gp = _src_value(sock, gpath) if depth <= 8 else (None, sock.default_value)
+    if fs is None:
+        v = gp
         try:
             return [v[0], v[1], v[2], 1.0]
         except TypeError:
             return [float(v)] * 3 + [1.0]
-    n = sock.links[0].from_node
+    n = fs.node
     t = n.bl_idname
+    ec = lambda i: _estimate_color(i, depth + 1, gp)  # noqa: E731
+    ev = lambda i: _estimate_value(i, depth + 1, gp)  # noqa: E731
     if t == "ShaderNodeTexImage":
         st = _image_stats(n.image)
         if st:
-            if sock.links[0].from_socket.name == "Alpha":
+            if fs.name == "Alpha":
                 return [1.0, 1.0, 1.0, 1.0]
             return list(st[0]) + [1.0]
         return [0.5, 0.5, 0.5, 1.0]
-    if t == "NodeReroute":
-        return _estimate_color(n.inputs[0], depth + 1)
     if t in ("ShaderNodeMix", "ShaderNodeMixRGB") and (t == "ShaderNodeMixRGB" or n.data_type == "RGBA"):
-        fs, sa, sb = _mix_inputs(n)
+        fsock, sa, sb = _mix_inputs(n)
         if sa is not None and sb is not None:
-            f = max(0.0, min(1.0, _estimate_value(fs, depth + 1)))
-            a = _estimate_color(sa, depth + 1)
-            b = _estimate_color(sb, depth + 1)
+            f = max(0.0, min(1.0, ev(fsock)))
+            a = ec(sa)
+            b = ec(sb)
             return [_blend(n.blend_type, a[i], b[i], f) for i in range(3)] + [1.0]
     if t == "ShaderNodeInvert":
-        f = _estimate_value(n.inputs[0], depth + 1)
-        c = _estimate_color(n.inputs[1], depth + 1)
+        f = ev(n.inputs[0])
+        c = ec(n.inputs[1])
         return [c[i] + f * ((1.0 - c[i]) - c[i]) for i in range(3)] + [1.0]
     if t == "ShaderNodeGamma":
-        c = _estimate_color(n.inputs[0], depth + 1)
-        g = _estimate_value(n.inputs[1], depth + 1)
+        c = ec(n.inputs[0])
+        g = ev(n.inputs[1])
         return [max(0.0, c[i]) ** g for i in range(3)] + [1.0]
     if t == "ShaderNodeHueSaturation":
-        c = _estimate_color(n.inputs["Color"], depth + 1)
-        v = _estimate_value(n.inputs["Value"], depth + 1)
-        s = _estimate_value(n.inputs["Saturation"], depth + 1)
+        c = ec(n.inputs["Color"])
+        v = ev(n.inputs["Value"])
+        s = ev(n.inputs["Saturation"])
         l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
         return [max(0.0, (l + (c[i] - l) * s) * v) for i in range(3)] + [1.0]
     if t == "ShaderNodeBrightContrast":
-        c = _estimate_color(n.inputs["Color"], depth + 1)
-        br = _estimate_value(n.inputs["Bright"], depth + 1)
-        co = _estimate_value(n.inputs["Contrast"], depth + 1)
+        c = ec(n.inputs["Color"])
+        br = ev(n.inputs["Bright"])
+        co = ev(n.inputs["Contrast"])
         return [max(0.0, (1.0 + co) * c[i] + br - co * 0.5) for i in range(3)] + [1.0]
     if t == "ShaderNodeValToRGB":
         # evaluate the ramp over the estimated factor distribution (procedural noise ~ 0.5 +/- 0.15)
-        f = _estimate_value(n.inputs["Fac"] if "Fac" in n.inputs else n.inputs[0], depth + 1)
+        f = ev(n.inputs["Fac"] if "Fac" in n.inputs else n.inputs[0])
         offs = (-0.3, -0.2, -0.1, 0.0, 0.1, 0.2, 0.3)
         wts = (0.04, 0.11, 0.21, 0.28, 0.21, 0.11, 0.04)
         c = [0.0] * 4
@@ -405,7 +418,7 @@ def _estimate_color(sock, depth=0):
         return list(n.outputs[0].default_value)
     for inp in n.inputs:
         if inp.type == "RGBA":
-            return _estimate_color(inp, depth + 1)
+            return ec(inp)
     return [0.5, 0.5, 0.5, 1.0]
 
 
@@ -416,41 +429,68 @@ _MATH_OPS = {
 }
 
 
-def _estimate_value(sock, depth=0):
-    if not sock.is_linked or depth > 8:
-        v = sock.default_value
+def _fresnel_average(ior):
+    """Cosine-weighted hemisphere average of the dielectric Fresnel factor (Schlick: F0 + (1 - F0) / 21) - what a
+    Fresnel-driven mix shows on average over a curved surface (the face-on value alone would hide the rim)."""
+    f0 = ((ior - 1.0) / (ior + 1.0)) ** 2 if ior > 0 else 0.0
+    return f0 + (1.0 - f0) / 21.0
+
+
+def _estimate_value(sock, depth=0, gpath=()):
+    """Approximate constant for a value chain (procedural textures ~ 0.5). Follows reroutes, muted nodes, groups."""
+    fs, gp = _src_value(sock, gpath) if depth <= 8 else (None, sock.default_value)
+    if fs is None:
+        v = gp
         try:
             return float(v)
         except TypeError:
             return float(sum(v[:3]) / 3.0)
-    n = sock.links[0].from_node
+    n = fs.node
     t = n.bl_idname
+    ev = lambda i: _estimate_value(i, depth + 1, gp)  # noqa: E731
     if t == "ShaderNodeValue":
         return float(n.outputs[0].default_value)
-    if t == "NodeReroute":
-        return _estimate_value(n.inputs[0], depth + 1)
     if t in ("ShaderNodeTexNoise", "ShaderNodeTexVoronoi", "ShaderNodeTexMusgrave", "ShaderNodeTexWave",
              "ShaderNodeTexMagic", "ShaderNodeTexGradient", "ShaderNodeTexWhiteNoise"):
         return 0.5
+    if t == "ShaderNodeTexImage":
+        st = _image_stats(n.image)
+        if st:
+            return 1.0 if fs.name == "Alpha" else float(sum(st[0]) / 3.0)
+        return 0.5
     if t == "ShaderNodeMath":
-        a = _estimate_value(n.inputs[0], depth + 1)
-        b = _estimate_value(n.inputs[1], depth + 1)
+        a = ev(n.inputs[0])
+        b = ev(n.inputs[1])
         op = _MATH_OPS.get(n.operation)
         if op is None and n.operation == "MULTIPLY_ADD":
-            v = a * b + _estimate_value(n.inputs[2], depth + 1)
+            v = a * b + ev(n.inputs[2])
         else:
             v = op(a, b) if op else a
         return max(0.0, min(1.0, v)) if n.use_clamp else v
     if t == "ShaderNodeMapRange":
-        v = _estimate_value(n.inputs[0], depth + 1)
-        f0, f1, t0, t1 = (float(n.inputs[i].default_value) for i in (1, 2, 3, 4))
+        v = ev(n.inputs[0])
+        f0, f1, t0, t1 = (ev(n.inputs[i]) for i in (1, 2, 3, 4))
         x = (v - f0) / (f1 - f0) if abs(f1 - f0) > 1e-9 else 0.0
         if n.clamp:
             x = max(0.0, min(1.0, x))
         return t0 + x * (t1 - t0)
-    if n.bl_idname == "ShaderNodeValToRGB":
+    if t == "ShaderNodeFresnel":
+        return _fresnel_average(ev(n.inputs["IOR"]))
+    if t == "ShaderNodeLayerWeight":
+        # Cycles: Fresnel = dielectric Fresnel at eta 1 / (1 - Blend); Facing = 1 - |N.V|^k, k = 2 Blend (Blend < 0.5)
+        # or 0.5 / (1 - Blend), whose cosine-weighted hemisphere average is k / (k + 2)
+        b = max(0.0, min(1.0 - 1e-5, ev(n.inputs["Blend"])))
+        if fs.name == "Fresnel":
+            return _fresnel_average(1.0 / (1.0 - b))
+        k = 2.0 * b if b < 0.5 else 0.5 / (1.0 - b)
+        return k / (k + 2.0)
+    if t == "ShaderNodeValToRGB":
         els = n.color_ramp.elements
         return sum(sum(e.color[:3]) / 3 for e in els) / len(els)
+    if t in ("ShaderNodeMix", "ShaderNodeMixRGB"):
+        c = _estimate_color(sock, depth, gpath) if (t == "ShaderNodeMixRGB" or n.data_type == "RGBA") else None
+        if c is not None:
+            return float(sum(c[:3]) / 3.0)
     for inp in n.inputs:
         if inp.type == "VALUE" and not inp.is_linked:
             return float(inp.default_value)
@@ -698,9 +738,121 @@ def _cutout_mask(mix):
 
 
 def normalise_material(mat):
-    if mat is None or mat.name in NORMALISED or not mat.use_nodes or not mat.node_tree:
+    if mat is None or mat.name in NORMALISED:
         return
     NORMALISED.add(mat.name)
+    describe_material(mat)  # first, on the untouched node tree
+    _normalise_tree(mat)
+    describe_game_view(mat)
+
+
+def describe_game_view(mat):
+    """MATERIALS[name]["game"]: the material reduced to one Principled BSDF by _normalise_tree (nested mixes resolved
+    to their first Principled, cut-outs as Alpha, texture chains baked or estimated), with the alpha mode and base
+    tint it decided. This is the surface the game's look was built from (the glTF of earlier builds); the raw
+    description above keeps everything else (lobes, light path, volume) for the importer to use."""
+    d = MATERIALS.get(mat.name)
+    if d is None or not mat.use_nodes or not mat.node_tree:
+        return
+    out = next((n for n in mat.node_tree.nodes if n.bl_idname == "ShaderNodeOutputMaterial" and n.is_active_output), None)
+    if out is None or not out.inputs["Surface"].is_linked:
+        return
+    surf = out.inputs["Surface"].links[0].from_node
+    if surf.bl_idname != "ShaderNodeBsdfPrincipled":
+        d["game"] = dict(surface=surf.bl_idname.replace("ShaderNode", ""))
+        return
+    ga = _gltf_alpha(surf, mat)  # before _leaf, whose chain bakes replace the arithmetic in the tree
+    p = _leaf(surf, (), mat)["inputs"]
+    d["game"] = dict(surface="BsdfPrincipled", principled=p,
+                     alpha_fix=ALPHA_FIX.get(mat.name), base_tint=BASE_TINT.get(mat.name),
+                     nested_mix=mat.name in NESTED_MIX, soft_alpha=mat.name in SOFT_ALPHA)
+    if ga is not None and ga.get("tex") != (p.get("Alpha") or {}).get("tex"):
+        ga["cycles"] = p.get("Alpha")
+        p["Alpha"] = ga
+    bc, al = p.get("Base Color"), p.get("Alpha")
+    if isinstance(al, dict) and al.get("tex") and al.get("ch") in ("R", "G", "B", "RGB") and isinstance(bc, dict):
+        if bc.get("tex") and bc["tex"] != al["tex"] and bc.get("coords") == al.get("coords"):
+            tid = _premultiplied_cutout(mat.name, bc["tex"], al["tex"], al["ch"])
+            if tid:
+                p["Base Color"] = dict(bc, tex=tid, straight=bc["tex"])
+        elif "v" in bc and "tex" not in bc and "approx" not in bc:
+            # constant colour: glTF packed a white texture premultiplied by the mask under the colour as its factor
+            tid = _premultiplied_cutout(mat.name, None, al["tex"], al["ch"])
+            if tid:
+                p["Base Color"] = dict(tex=tid, ch="RGB", coords=al.get("coords"), straight=bc)
+                if not d["game"]["base_tint"]:
+                    v = bc["v"] if isinstance(bc["v"], list) else [bc["v"]] * 3
+                    d["game"]["base_tint"] = list(v[:3])
+
+
+def _gltf_alpha(surf, mat):
+    """The alpha the glTF exporter read: through Math / Invert nodes over one image it took the image itself and
+    dropped the arithmetic. The Mix(Principled, Transparent) cut-outs (factor = coverage of the Transparent lobe) were
+    wired as Alpha = 1 - factor, so the game drew them with the factor image as alpha - the pickup's perforated
+    steel 72% solid where Cycles shows 72% holes. Image binding of that, or None when Alpha is not such a chain."""
+    sock = surf.inputs.get("Alpha")
+    if sock is None:
+        return None
+    gp, steps = (), 0
+    while steps < 8:
+        k, s, gp = _resolve(sock, gp)
+        if k != "link":
+            return None
+        n = s.node
+        if n.bl_idname in ("ShaderNodeTexImage", "ShaderNodeSeparateColor", "ShaderNodeSeparateRGB"):
+            return _image_binding(s, gp, mat, "data") if steps else None
+        if n.bl_idname not in ("ShaderNodeMath", "ShaderNodeInvert"):
+            return None
+        linked = [i for i in n.inputs if i.enabled and i.is_linked and i.type in ("VALUE", "RGBA")]
+        if len(linked) != 1:
+            return None
+        sock, steps = linked[0], steps + 1
+    return None
+
+
+def _premultiplied_cutout(mat_name, base_tid, mask_tid, ch):
+    """The base colour the glTF exporter packed when a cut-out's mask came from the colour channels of another image
+    (the shrub leaves' baked factor): RGB multiplied by the mask, the mask as alpha. Mipmaps of that texture fade the
+    leaf edges towards black, which is the look the game was tuned with; the straight base keeps the leaf colour under
+    transparent texels. A mask packed in an image's alpha channel stayed straight, so only this case is rewritten.
+    base_tid None: a constant base colour (white premultiplied; the colour is the tint). Written beside the bakes;
+    None if a file is missing."""
+    import numpy as np
+    import OpenImageIO as oiio
+    tb, tm = (TEXTURES.get(base_tid) if base_tid else {}), TEXTURES.get(mask_tid)
+    if tb is None or not tm:
+        return None
+    m = oiio.ImageBuf(os.path.join(OUT, tm["file"]))
+    b = oiio.ImageBuf(os.path.join(OUT, tb["file"])) if base_tid else m
+    if b.has_error or m.has_error:
+        log("  WARN premultiplied cut-out for %s: %s %s" % (mat_name, b.geterror(), m.geterror()))
+        return None
+    w, h = b.spec().width, b.spec().height
+    if (m.spec().width, m.spec().height) != (w, h):
+        m = oiio.ImageBufAlgo.resize(m, roi=oiio.ROI(0, w, 0, h, 0, 1, 0, m.spec().nchannels))
+    mk = np.asarray(m.get_pixels(oiio.FLOAT)).reshape(h, w, -1)
+    a = mk[..., "RGB".index(ch) if ch in ("R", "G", "B") else 0]
+    if base_tid:
+        rgb = np.asarray(b.get_pixels(oiio.FLOAT)).reshape(h, w, -1)[..., :3]  # encoded values, as glTF multiplied them
+    else:
+        rgb = np.ones((h, w, 3), np.float32)
+    out = np.ascontiguousarray(np.concatenate([rgb * a[..., None], a[..., None]], axis=2).astype(np.float32))
+    fname = re.sub(r"[^A-Za-z0-9_.-]", "_", "%s__BaseColorCut.png" % mat_name)
+    path = os.path.join(OUT, "Baked", fname)
+    buf = oiio.ImageBuf(oiio.ImageSpec(w, h, 4, oiio.UINT8))
+    buf.set_pixels(oiio.ROI(0, w, 0, h, 0, 1, 0, 4), out)
+    if not buf.write(path):
+        log("  WARN premultiplied cut-out for %s: %s" % (mat_name, buf.geterror()))
+        return None
+    img = bpy.data.images.load(path, check_existing=True)
+    src = bpy.data.images.get(base_tid) if base_tid else None
+    img.colorspace_settings.name = src.colorspace_settings.name if src else "sRGB"  # glTF stored it as base colour
+    return texture_id(img)
+
+
+def _normalise_tree(mat):
+    if not mat.use_nodes or not mat.node_tree:
+        return
     nt = mat.node_tree
     _strip_bad_images(nt)
     out = next((n for n in nt.nodes if n.bl_idname == "ShaderNodeOutputMaterial" and n.is_active_output), None) \
@@ -864,6 +1016,499 @@ def normalise_material(mat):
 
 
 # ----------------------------------------------------------------------------------------------
+# Material description (Manifests/_materials.json)
+#
+# The exporter's own reading of every exported Blender material, made from the node data alone: no material,
+# object or texture name is interpreted, and the glTF exporter (whose material reading changes between Blender
+# releases) is not involved. Cycles is the reference renderer, so the tree is read from the output Cycles renders.
+#   leaves   every shader node reached from the Surface / Volume outputs, each input as a binding:
+#              {"v": constant}                                       unlinked (or a constant expression)
+#              {"tex": id, "ch": "RGB"|"R"|"G"|"B"|"A", "mean": ..}  an image (or one channel of it)
+#              {"normal_map": {...}} / {"bump": {...}}               normal perturbation
+#              {"v": estimate, "approx": why}                        procedural / geometry inputs (estimated)
+#            texture-space colour chains are baked by Cycles first (bake_chain), so they arrive as images.
+#   rays     per ray type (camera, shadow, diffuse, glossy): the leaves that ray sees, with their weights; Mix
+#            Shader factors driven by Light Path outputs are evaluated per ray, image factors become masks.
+#   textures id -> file under the export root (copied byte for byte from the packed / external image), colour
+#            space, alpha mode, size and mean linear colour / alpha statistics.
+# ----------------------------------------------------------------------------------------------
+MAT_SCHEMA = 1
+MATERIALS = {}
+TEXTURES = {}
+RAY_TYPES = {
+    # Light Path outputs for a ray of each kind (outputs not listed are 0); depth outputs: the camera ray is depth 0
+    "camera": {"Is Camera Ray": 1.0},
+    "shadow": {"Is Shadow Ray": 1.0, "Ray Depth": 1.0},
+    "diffuse": {"Is Diffuse Ray": 1.0, "Is Reflection Ray": 1.0, "Ray Depth": 1.0, "Diffuse Depth": 1.0},
+    "glossy": {"Is Glossy Ray": 1.0, "Is Reflection Ray": 1.0, "Ray Depth": 1.0, "Glossy Depth": 1.0},
+}
+_LP_VARYING = {"Ray Length"}
+
+
+def _r6(x):
+    return round(float(x), 6)
+
+
+def _val(sock):
+    """JSON constant of an unlinked input socket (None for sockets without a value, e.g. shader inputs)."""
+    if sock is None or not hasattr(sock, "default_value"):
+        return None
+    v = sock.default_value
+    try:
+        return [_r6(c) for c in v]
+    except TypeError:
+        return _r6(v) if not isinstance(v, str) else v
+
+
+def _resolve(sock, gpath=()):
+    """What feeds an input socket, through reroutes, muted nodes and node groups (in and out).
+    ("link", from_socket, gpath) for a real node's output, or ("value", input_socket_or_None, gpath)."""
+    for _ in range(128):
+        links = [l for l in sock.links if l.is_valid and not l.is_muted] if sock.is_linked else []
+        if not links:
+            return "value", sock, gpath
+        fs = links[0].from_socket
+        fn = fs.node
+        if fn.bl_idname == "NodeReroute":
+            sock = fn.inputs[0]
+            continue
+        if fn.mute:
+            il = next((l for l in fn.internal_links if l.to_socket == fs), None)
+            if il is None:
+                return "value", None, gpath
+            sock = il.from_socket
+            continue
+        if fn.bl_idname == "ShaderNodeGroup":
+            tree = fn.node_tree
+            go = None if tree is None else (
+                next((n for n in tree.nodes if n.bl_idname == "NodeGroupOutput" and n.is_active_output), None)
+                or next((n for n in tree.nodes if n.bl_idname == "NodeGroupOutput"), None))
+            tgt = None if go is None else next((i for i in go.inputs if i.identifier == fs.identifier), None)
+            if tgt is None:
+                return "value", None, gpath
+            sock, gpath = tgt, gpath + (fn,)
+            continue
+        if fn.bl_idname == "NodeGroupInput":
+            if not gpath:
+                return "value", None, gpath
+            tgt = next((i for i in gpath[-1].inputs if i.identifier == fs.identifier), None)
+            if tgt is None:
+                return "value", None, gpath
+            sock, gpath = tgt, gpath[:-1]
+            continue
+        return "link", fs, gpath
+    return "value", None, gpath
+
+
+def _cycles_output(nt):
+    """The material output Cycles renders: a CYCLES-targeted one (active first), else an ALL-targeted one."""
+    outs = [n for n in nt.nodes if n.bl_idname == "ShaderNodeOutputMaterial"]
+    for tgt in ("CYCLES", "ALL"):
+        c = [n for n in outs if n.target == tgt]
+        if c:
+            return next((n for n in c if n.is_active_output), c[0])
+    return None
+
+
+def _file_bytes(img):
+    if img.packed_file is not None:
+        return bytes(img.packed_file.data)
+    if img.source == "FILE":
+        p = bpy.path.abspath(img.filepath, library=img.library)
+        if os.path.isfile(p):
+            with open(p, "rb") as f:
+                return f.read()
+    return None
+
+
+_MAGIC = ((b"\x89PNG", ".png"), (b"\xff\xd8", ".jpg"), (b"v/1\x01", ".exr"), (b"#?RADIANCE", ".hdr"),
+          (b"#?RGBE", ".hdr"), (b"II*\x00", ".tif"), (b"MM\x00*", ".tif"), (b"BM", ".bmp"))
+
+
+def texture_id(img):
+    """Register an image for _materials.json and write its file once (exact bytes). None if it has no pixels."""
+    if img is None:
+        return None
+    key = img.name
+    if key in TEXTURES:
+        return key if TEXTURES[key] is not None else None
+    TEXTURES[key] = None
+    if not _image_ok(img):
+        return None
+    import zlib
+    baked_dir = os.path.normcase(os.path.abspath(os.path.join(OUT, "Baked")))
+    path = bpy.path.abspath(img.filepath) if img.filepath else ""
+    if path and os.path.normcase(os.path.dirname(os.path.abspath(path))) == baked_dir:
+        rel, source = os.path.relpath(path, OUT).replace("\\", "/"), "baked"
+    else:
+        data = _file_bytes(img)
+        if data is None:
+            return None
+        ext = next((e for m, e in _MAGIC if data.startswith(m)), None)
+        if ext is None and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            ext = ".webp"
+        if ext is None and len(data) > 18 and data[-18:-2] == b"TRUEVISION-XFILE":
+            ext = ".tga"
+        ext = ext or (os.path.splitext(img.filepath)[1].lower() or ".bin")
+        # named after the original file and its content: copies of one image (".002" datablocks) share one file
+        base = os.path.basename(bpy.path.abspath(img.filepath)) if img.filepath else img.name
+        stem = re.sub(r"[^A-Za-z0-9_-]+", "_", os.path.splitext(base)[0])[:48].strip("_") or "tex"
+        rel = "Textures/%s_%08x%s" % (stem, zlib.crc32(data), ext)
+        dst = os.path.join(OUT, rel)
+        if not os.path.isfile(dst) or os.path.getsize(dst) != len(data):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(dst, "wb") as f:
+                f.write(data)
+        source = "packed" if img.packed_file is not None else "file"
+    st = _image_stats(img)
+    TEXTURES[key] = dict(file=rel, source=source, colorspace=img.colorspace_settings.name, alpha_mode=img.alpha_mode,
+                         size=list(img.size), channels=img.channels, float=bool(img.is_float),
+                         mean=[_r6(c) for c in st[0]] if st else None,
+                         alpha_min=_r6(st[1]) if st else None, alpha_soft=_r6(st[2]) if st else None,
+                         soft=_channel_soft(img))
+    return key
+
+
+def _channel_soft(img):
+    """Per channel (R, G, B, A): fraction of texels strictly between 0.1 and 0.9 of the values Cycles reads (sRGB
+    decoded), so the importer can tell a binary cut-out mask (MASK) from a soft one (translucent blend)."""
+    import numpy as np
+    try:
+        w, h = img.size
+        ch = img.channels
+        px = np.empty(w * h * ch, np.float32)
+        img.pixels.foreach_get(px)
+        px = px.reshape(-1, ch)[::7].astype(np.float64)
+    except Exception:  # noqa: BLE001
+        return None
+    if not img.is_float and _srgb_space(img.colorspace_settings.name):
+        c = px[:, :min(3, ch)]
+        px[:, :min(3, ch)] = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    out = {}
+    for i, k in enumerate("RGBA"):
+        v = px[:, i] if i < ch else np.ones(len(px))
+        out[k] = _r6(((v > 0.1) & (v < 0.9)).mean()) if len(v) else 0.0
+    return out
+
+
+def _srgb_space(name):
+    return "srgb" in name.lower() and "linear" not in name.lower()
+
+
+def _converted_texture(img, tid, to_linear):
+    """A variant of an image whose colour space does not match its role, holding the values Cycles computes:
+    Cycles decodes an sRGB image wired into a data input (roughness, masks, normal maps) and reads a non-colour
+    image raw as linear colour. Unreal ties the decode to the texture asset, so the variant carries the decoded
+    (16-bit linear) or encoded (8-bit sRGB) values. Alpha is linear in both and never converted."""
+    vid = tid + ("@linear" if to_linear else "@srgb")
+    if vid in TEXTURES:
+        return vid if TEXTURES[vid] is not None else tid
+    TEXTURES[vid] = None
+    if img.is_float:
+        return tid
+    import numpy as np
+    import OpenImageIO as oiio
+    w, h = img.size
+    ch = img.channels
+    px = np.empty(w * h * ch, np.float32)
+    img.pixels.foreach_get(px)
+    px = px.reshape(h, w, ch)[::-1].copy()  # Blender rows are bottom-up
+    c = px[..., :3]
+    if to_linear:
+        px[..., :3] = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    else:
+        c = np.clip(c, 0.0, 1.0)
+        px[..., :3] = np.where(c <= 0.0031308, c * 12.92, 1.055 * np.power(c, 1.0 / 2.4) - 0.055)
+    src = TEXTURES[tid]
+    rel = os.path.splitext(src["file"])[0] + ("_lin.png" if to_linear else "_srgb.png")
+    buf = oiio.ImageBuf(oiio.ImageSpec(w, h, ch, oiio.UINT16 if to_linear else oiio.UINT8))
+    buf.set_pixels(oiio.ROI(0, w, 0, h, 0, 1, 0, ch), np.ascontiguousarray(px))
+    if not buf.write(os.path.join(OUT, rel)):
+        log("  texture conversion failed for %s: %s" % (img.name, buf.geterror()))
+        return tid
+    TEXTURES[vid] = dict(src, file=rel, source="converted", converted_from=tid,
+                         colorspace="Non-Color" if to_linear else "sRGB")
+    return vid
+
+
+def _image_binding(fs, gpath, mat, role="data"):
+    """Binding for an image output socket (Color / Alpha), or a Separate Color channel of one. role: "color" (a
+    colour input, sampled as sRGB), "data" or "normal" (linear)."""
+    n, ch = fs.node, None
+    if n.bl_idname in ("ShaderNodeSeparateColor", "ShaderNodeSeparateRGB"):
+        if n.bl_idname == "ShaderNodeSeparateColor" and n.mode != "RGB":
+            return None
+        ch = {"Red": "R", "Green": "G", "Blue": "B", "R": "R", "G": "G", "B": "B"}.get(fs.name)
+        k, src, gpath = _resolve(n.inputs[0], gpath)
+        if k != "link" or src.node.bl_idname != "ShaderNodeTexImage" or src.name != "Color" or ch is None:
+            return None
+        n = src.node
+    elif n.bl_idname == "ShaderNodeTexImage":
+        ch = "A" if fs.name == "Alpha" else "RGB"
+    else:
+        return None
+    tid = texture_id(n.image)
+    if tid is None:
+        return None
+    if ch != "A" and _srgb_space(TEXTURES[tid]["colorspace"]) != (role == "color"):
+        tid = _converted_texture(n.image, tid, to_linear=role != "color")
+    b = {"tex": tid, "ch": ch, "coords": _coords_sig(n) if not gpath else "group"}
+    if n.extension != "REPEAT":
+        b["extension"] = n.extension
+    if n.interpolation != "Linear":
+        b["interpolation"] = n.interpolation
+    if gpath:
+        b["in_group"] = True
+    return b
+
+
+def _coords_sig(img):
+    """Short stable id of an image node's texture coordinates (source, projection and mapping transforms)."""
+    import zlib
+    src, chain = _image_vector_source(img)
+    maps = [m if isinstance(m, tuple) else _mapping_matrix(m) for m in reversed(chain)]
+    sig = repr((src, img.projection, [([[round(x, 5) for x in r] for r in A], [round(x, 5) for x in b], nz)
+                                      for A, b, nz in maps]))
+    return "%s:%08x" % (src[0], zlib.crc32(sig.encode("utf-8")))
+
+
+def _combine_source(comb, gpath):
+    """(image node, recipe) when every input of a Combine node traces (through Separate / Math / Invert nodes) to one
+    image; recipe["ops"] lists per output channel the node chain from the image."""
+    imgs, ops, where = set(), [], None
+    for sock in comb.inputs:
+        if not sock.enabled:
+            continue
+        chain, stack = [], [(sock, gpath)]
+        while stack:
+            sk, gp = stack.pop()
+            k, s, g2 = _resolve(sk, gp)
+            if k != "link":
+                chain.append("const")
+                continue
+            n = s.node
+            if n.bl_idname == "ShaderNodeTexImage" and n.image is not None:
+                imgs.add(n)
+                where = g2
+                chain.append("image")
+            elif n.bl_idname in ("ShaderNodeSeparateColor", "ShaderNodeSeparateRGB", "ShaderNodeSeparateXYZ"):
+                chain.append("%s.%s" % (n.bl_idname.replace("ShaderNode", ""), s.name))
+                stack.append((n.inputs[0], g2))
+            elif n.bl_idname in ("ShaderNodeMath", "ShaderNodeInvert"):
+                chain.append(n.bl_idname.replace("ShaderNode", "") + "." + getattr(n, "operation", "INVERT"))
+                stack.extend((i, g2) for i in n.inputs if i.is_linked)
+            else:
+                return None, None
+        ops.append("<-".join(chain))
+    if len(imgs) != 1:
+        return None, None
+    return next(iter(imgs)), dict(ops=ops, gpath=where)
+
+
+def _binding(sock, gpath, mat, consumer=None, srgb=False, depth=0, role=None):
+    """Binding (see the section comment) for an input socket of a shader node. srgb: a colour input."""
+    role = role or ("color" if srgb else "data")
+    k, s, gp = _resolve(sock, gpath)
+    if k == "value":
+        v = _val(s) if s is not None else None
+        return {"v": v if v is not None else 0.0}
+    n = s.node
+    t = n.bl_idname
+    if t in ("ShaderNodeTexImage", "ShaderNodeSeparateColor", "ShaderNodeSeparateRGB"):
+        b = _image_binding(s, gp, mat, role)
+        if b is not None:
+            return b
+    if t == "ShaderNodeNormalMap" and depth < 2:
+        return {"normal_map": dict(space=n.space, uv_map=n.uv_map or None,
+                                   strength=_binding(n.inputs["Strength"], gp, mat, depth=depth + 1),
+                                   color=_binding(n.inputs["Color"], gp, mat, n, False, depth + 1, "normal"))}
+    if t == "ShaderNodeBump" and depth < 2:
+        return {"bump": dict(invert=bool(n.invert), strength=_binding(n.inputs["Strength"], gp, mat, depth=depth + 1),
+                             distance=_binding(n.inputs["Distance"], gp, mat, depth=depth + 1),
+                             height=_binding(n.inputs["Height"], gp, mat, n, False, depth + 1),
+                             normal=_binding(n.inputs["Normal"], gp, mat, n, False, depth + 1))}
+    if t in ("ShaderNodeRGB", "ShaderNodeValue"):
+        return {"v": _val(n.outputs[0])}
+    if role == "normal" and t in ("ShaderNodeCombineXYZ", "ShaderNodeCombineColor", "ShaderNodeCombineRGB"):
+        # a normal map re-assembled from one image's channels (usually a DirectX -> OpenGL green flip): the image,
+        # with the channel recipe for an importer that can apply it (glTF carried the image as-is)
+        img, recipe = _combine_source(n, gp)
+        if img is not None:
+            b = _image_binding(img.outputs["Color"], recipe["gpath"], mat, role)
+            if b is not None:
+                b["combine"] = recipe["ops"]
+                return b
+    # a colour chain: baked by Cycles when it is a texture-space function of one image in the material's own tree
+    if consumer is not None and not gp and consumer.id_data == mat.node_tree and sock.node == consumer:
+        try:
+            if bake_chain(mat, consumer, sock.name, srgb):
+                kb, sb, gb = _resolve(sock, gpath)
+                if kb == "link":
+                    b = _image_binding(sb, gb, mat, role)
+                    if b is not None:
+                        return b
+        except Exception as e:  # noqa: BLE001
+            log("  chain bake failed for %s/%s: %s" % (mat.name, sock.name, e))
+    approx = t.replace("ShaderNode", "")
+    if gp:
+        approx += " (in group)"
+    if sock.type == "RGBA":
+        return {"v": [_r6(c) for c in _estimate_color(sock, 0, gpath)], "approx": approx}
+    if sock.type in ("VALUE", "INT"):
+        return {"v": _r6(_estimate_value(sock, 0, gpath)), "approx": approx}
+    return {"v": None, "approx": approx}  # vector inputs (Tangent, Normal) driven by geometry nodes
+
+
+def _factor(sock, gpath, ray, mat, mix):
+    """A Mix Shader factor for one ray type: ("c", value) | ("mask", binding) | ("est", value, why)."""
+    k, s, gp = _resolve(sock, gpath)
+    if k == "value":
+        v = _val(s) if s is not None else 0.0
+        return "c", float(v if not isinstance(v, list) else sum(v[:3]) / 3.0)
+    n = s.node
+    t = n.bl_idname
+    if t == "ShaderNodeLightPath":
+        if s.name in _LP_VARYING:
+            return "est", 1.0, "LightPath:" + s.name
+        return "c", RAY_TYPES[ray].get(s.name, 0.0)
+    if t == "ShaderNodeValue":
+        return "c", float(n.outputs[0].default_value)
+    if t in ("ShaderNodeMath", "ShaderNodeClamp", "ShaderNodeMapRange"):
+        args = [_factor(i, gp, ray, mat, mix) for i in n.inputs if i.enabled and i.type in ("VALUE", "INT")]
+        if all(a[0] == "c" for a in args):
+            vals = [a[1] for a in args]
+            if t == "ShaderNodeClamp":
+                v = max(min(vals[1], vals[2]), min(max(vals[1], vals[2]), vals[0]))
+            elif t == "ShaderNodeMapRange":
+                f0, f1, t0, t1 = vals[1:5]
+                x = (vals[0] - f0) / (f1 - f0) if abs(f1 - f0) > 1e-9 else 0.0
+                v = t0 + (max(0.0, min(1.0, x)) if n.clamp else x) * (t1 - t0)
+            else:
+                op = _MATH_OPS.get(n.operation)
+                if n.operation == "MULTIPLY_ADD":
+                    v = vals[0] * vals[1] + vals[2]
+                elif op is not None:
+                    v = op(vals[0], vals[1])
+                else:
+                    return "est", _estimate_value(sock) if not gp else 0.5, "Math:" + n.operation
+                if n.use_clamp:
+                    v = max(0.0, min(1.0, v))
+            return "c", float(v)
+    b = _binding(sock, gpath, mat, consumer=mix, srgb=False)
+    if "tex" in b:
+        return "mask", b
+    v = b.get("v")
+    v = float(v if not isinstance(v, list) else sum(v[:3]) / 3.0) if v is not None else 0.5
+    return ("est", v, b.get("approx", t)) if "approx" in b else ("c", v)
+
+
+def _closure(sock, gpath, ray, mat, weight, masks, out, leaves, depth=0):
+    """Append (leaf index, weight, masks) for every shader leaf a ray of this type sees through sock."""
+    if weight <= 1e-6 or depth > 32:
+        return
+    k, s, gp = _resolve(sock, gpath)
+    if k != "link":
+        return
+    n = s.node
+    t = n.bl_idname
+    if t == "ShaderNodeMixShader":
+        f = _factor(n.inputs[0], gp, ray, mat, n)
+        if f[0] == "c":
+            fv = max(0.0, min(1.0, f[1]))
+            _closure(n.inputs[1], gp, ray, mat, weight * (1.0 - fv), masks, out, leaves, depth + 1)
+            _closure(n.inputs[2], gp, ray, mat, weight * fv, masks, out, leaves, depth + 1)
+        elif f[0] == "mask":
+            _closure(n.inputs[1], gp, ray, mat, weight, masks + [dict(f[1], invert=True)], out, leaves, depth + 1)
+            _closure(n.inputs[2], gp, ray, mat, weight, masks + [dict(f[1], invert=False)], out, leaves, depth + 1)
+        else:
+            fv = max(0.0, min(1.0, f[1]))
+            est = dict(est=_r6(fv), approx=f[2])
+            _closure(n.inputs[1], gp, ray, mat, weight * (1.0 - fv), masks + [dict(est, side=1)], out, leaves, depth + 1)
+            _closure(n.inputs[2], gp, ray, mat, weight * fv, masks + [dict(est, side=2)], out, leaves, depth + 1)
+        return
+    if t == "ShaderNodeAddShader":
+        for i in (0, 1):
+            _closure(n.inputs[i], gp, ray, mat, weight, masks, out, leaves, depth + 1)
+        return
+    key = (n.as_pointer(), tuple(g.as_pointer() for g in gp))
+    if key not in leaves:
+        leaves[key] = (len(leaves), _leaf(n, gp, mat))
+    out.append([leaves[key][0], _r6(weight), masks])
+
+
+_LEAF_PROPS = ("distribution", "subsurface_method", "falloff", "component", "parametrization", "phase")
+
+
+def _leaf(n, gpath, mat):
+    d = {"type": n.bl_idname.replace("ShaderNode", "")}
+    for p in _LEAF_PROPS:
+        if hasattr(n, p):
+            d[p] = getattr(n, p)
+    ins = {}
+    for i in n.inputs:
+        if not i.enabled or i.type == "SHADER" or i.identifier == "Weight":
+            continue
+        srgb = i.type == "RGBA"
+        ins[i.name] = _binding(i, gpath, mat, consumer=n, srgb=srgb)
+    d["inputs"] = ins
+    if gpath:
+        d["group"] = [g.node_tree.name if g.node_tree else None for g in gpath]
+    return d
+
+
+def describe_material(mat):
+    """Fill MATERIALS[mat.name] from the untouched node tree (call once per material, before normalisation)."""
+    if mat is None or mat.name in MATERIALS:
+        return
+    d = dict(nodes=bool(mat.use_nodes and mat.node_tree), backface_culling=bool(mat.use_backface_culling),
+             viewport=dict(color=[_r6(c) for c in mat.diffuse_color], metallic=_r6(mat.metallic),
+                           roughness=_r6(mat.roughness)))
+    MATERIALS[mat.name] = d
+    if not d["nodes"]:
+        return
+    nt = mat.node_tree
+    out = _cycles_output(nt)
+    if out is None:
+        d["output"] = None
+        return
+    d["output"] = out.target
+    leaves = {}
+    rays = {}
+    for ray in RAY_TYPES:
+        lobes = []
+        _closure(out.inputs["Surface"], (), ray, mat, 1.0, [], lobes, leaves)
+        rays[ray] = lobes
+    vol = []
+    _closure(out.inputs["Volume"], (), "camera", mat, 1.0, [], vol, leaves)
+    d["leaves"] = [v[1] for v in sorted(leaves.values(), key=lambda x: x[0])]
+    # rays other than the camera's are written only where they differ from it
+    d["rays"] = {r: l for r, l in rays.items() if r == "camera" or l != rays["camera"]}
+    if vol:
+        d["volume"] = vol
+    disp = out.inputs.get("Displacement")
+    if disp is not None and disp.is_linked:
+        d["displacement"] = dict(method=getattr(mat, "displacement_method", None),
+                                 input=_binding(disp, (), mat))
+
+
+def write_materials_manifest():
+    for name, d in MATERIALS.items():
+        # the coordinates baked into the meshes' UVMap for this material (bake_texture_coords); None = render UVs
+        spec = UV_SPECS.get(name)
+        d["uv_coords"] = spec.get("coords") if spec else None
+    data = dict(schema=MAT_SCHEMA, materials=dict(sorted(MATERIALS.items())),
+                textures=dict(sorted((k, v) for k, v in TEXTURES.items() if v is not None)))
+    p = os.path.join(OUT, "Manifests", "_materials.json")
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+    approx = sum(1 for m in MATERIALS.values() for l in m.get("leaves", []) for b in l["inputs"].values()
+                 if isinstance(b, dict) and "approx" in b)
+    log("_materials.json: %d materials, %d textures, %d estimated inputs"
+        % (len(MATERIALS), len(data["textures"]), approx))
+
+
+# ----------------------------------------------------------------------------------------------
 # Texture-coordinate baking
 #
 # glTF can only express UV0 (+ KHR_texture_transform). The source scene maps most architecture,
@@ -1015,6 +1660,7 @@ def material_uv_spec(mat):
                         blend=float(getattr(img, "projection_blend", 0.0)), sig=sig)
 
         spec = describe(primary)
+        spec["coords"] = _coords_sig(primary)  # _materials.json: bindings on other coordinates are approximate
         if spec["src"][0] == "unsupported":
             UV_STATS["materials_unsupported_vector"] += 1
             if mat.name not in UV_WARNED:
@@ -1159,9 +1805,8 @@ def invalidate_depsgraph():
 
 
 def ue_translucent(mat):
-    """True when this material ends up translucent in UE: the build routes it to a glass master
-    (ue_build_world.glass_material_for: optics, then frosted / smoked / glass / window names unless plainly opaque)
-    or its texture alpha stays glTF BLEND. Pool water is SingleLayerWater (opaque blend mode).
+    """True when this material ends up translucent in UE - the same decision the world builder makes
+    (tools/material_model.py material_spec: glass / frosted masters, or a Principled instance with blend coverage).
 
     Ray-tracing instance masks are per mesh, not per section: a mesh with any opaque section is traced by Lumen's
     opaque GI / reflection rays, and with ray-traced translucency on, Lumen stops skipping its translucent sections
@@ -1170,18 +1815,29 @@ def ue_translucent(mat):
     into an all-opaque and an all-translucent part (see build_split)."""
     if mat is None:
         return False
-    normalise_material(mat)
-    n = mat.name
-    low = n.lower()
-    if low == "pool_water" or ("pool" in low and "water" in low and "line" not in low):
-        return False
-    if n in TRANSLUCENT or n in SOFT_ALPHA:
-        return True
-    if n in OPAQUE:
-        return False
-    if "frosted" in low or "smoked" in low:
-        return True
-    return any(k in low for k in ("glass", "window", "windshield")) and not GLASS_EXCLUDE_RE.search(n)
+    normalise_material(mat)  # describes the material first (MATERIALS / TEXTURES)
+    if mat.name not in _UE_TRANSLUCENT:
+        d = MATERIALS.get(mat.name)
+        _UE_TRANSLUCENT[mat.name] = d is not None and MM.material_spec(
+            mat.name, d, TEXTURES, 1.0, mat.name in vehicle_materials()).ue_translucent()
+    return _UE_TRANSLUCENT[mat.name]
+
+
+_UE_TRANSLUCENT = {}
+_VEHICLE_MATS = None
+
+
+def vehicle_materials():
+    """Names of the materials on the vehicle templates (VEHICLE_TPL_RE collections): the world builder routes
+    those with vehicle=True, so the opaque / translucent split must too."""
+    global _VEHICLE_MATS
+    if _VEHICLE_MATS is None:
+        _VEHICLE_MATS = set()
+        for c in bpy.data.collections:
+            if VEHICLE_TPL_RE.match(c.name):
+                for o in c.all_objects:
+                    _VEHICLE_MATS.update(sl.material.name for sl in getattr(o, "material_slots", ()) if sl.material)
+    return _VEHICLE_MATS
 
 
 def obj_translucency(o):
@@ -2374,6 +3030,38 @@ def bake_sky():
 # ----------------------------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------------------------
+def write_name_rules_report():
+    """The scene-structure rules that still rely on names (collections, object and template names) - the .blend has
+    no other data for them: game zones, the vehicle templates (instanced like shrubs and figurines), grass blade
+    meshes (plain 340k-face meshes), the night-only lights (same properties as the others), door leaves and hinges,
+    perches and prop categories. Each rule's matches go to Manifests/_name_rules.json; a rule that matches nothing,
+    or a top-level collection with geometry that no rule maps, is a WARN (a rename in the .blend)."""
+    tops = [c.name for c in SCENE.collection.children]
+    known = set(HERO_ZONES) | {NEIGHBOR_COLLECTION, "10_Lighting_And_Cameras"}
+    rep = dict(zones={t: HERO_ZONES.get(t, "neighborhood" if t == NEIGHBOR_COLLECTION else None) for t in tops})
+    for t in tops:
+        if t in known or t.startswith("__CATSIM"):  # the exporter's own scratch collection
+            continue
+        geo = [o for o in bpy.data.collections[t].all_objects if o.type in ("MESH", "CURVE", "FONT") and not o.hide_render]
+        if geo:
+            log("  WARN top-level collection %s (%d objects) maps to no game zone (not exported as hero / neighbourhood)" % (t, len(geo)))
+    tpls = sorted({o.instance_collection.name for o in SCENE.objects if o.instance_type == "COLLECTION" and o.instance_collection})
+    rep["vehicle_templates"] = [t for t in tpls if VEHICLE_TPL_RE.match(t)]
+    rep["other_templates"] = [t for t in tpls if not VEHICLE_TPL_RE.match(t)]
+    rep["grass_blade_meshes"] = sorted(o.name for o in SCENE.objects if BLADES_RE.search(o.name))
+    rep["hero_lawns"] = sorted(o.name for o in SCENE.objects if obj_zone(o) in HERO_ZONES and re.search(r"(Lawn|Turf)", o.name) and not BLADES_RE.search(o.name))
+    rep["night_lights"] = sorted(o.name for o in SCENE.objects if o.type == "LIGHT" and o.name.startswith("NightOpt"))
+    rep["body_paint_materials"] = sorted({m.name for m in bpy.data.materials if is_body_paint(m.name)})
+    rep["doors"] = dict(interior=sorted(INTERIOR_DOORS), exterior_hinged=sorted(EXTERIOR_HINGED), sliding=sorted(SLIDING), overhead=sorted(OVERHEAD))
+    rep["perches"] = [p[0] for p in PERCHES]
+    rep["prop_categories"] = sorted(PROP_WORDS)
+    for k in ("vehicle_templates", "grass_blade_meshes", "hero_lawns", "night_lights", "body_paint_materials"):
+        if not rep[k]:
+            log("  WARN name rule %s matches nothing (renamed in the .blend?)" % k)
+    write_json("_name_rules.json", rep)
+    log("name rules: " + ", ".join("%s %d" % (k, len(v)) for k, v in rep.items() if isinstance(v, (list, dict))))
+
+
 def main():
     log("source:", SRC_BLEND, "steps:", sorted(OPT["steps"]))
     if "refs" in OPT["steps"]:
@@ -2449,6 +3137,7 @@ def main():
     with open(os.path.join(OUT, "Manifests", "_baked_chains.json"), "w") as f:
         json.dump(dict(sorted(BAKED_CHAINS.items())), f, indent=1)
     log("glb material fixes:", json.dumps(dict(MATFIX_STATS)))
+    write_materials_manifest()
     if TRANSLUCENT or BASE_TINT or ALPHA_FIX or SHEEN:
         # merged with the previous file so a partial --steps run keeps the other assets' entries
         mp = os.path.join(OUT, "Manifests", "_translucent_materials.json")
@@ -2466,6 +3155,7 @@ def main():
             merged["light_path_transparent"] = old["light_path_transparent"]
         with open(mp, "w", encoding="utf-8") as f:
             json.dump(merged, f, indent=1)
+    write_name_rules_report()
     log("done. source blend untouched:", SRC_BLEND)
 
 

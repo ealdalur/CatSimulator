@@ -157,6 +157,46 @@ namespace
 		return Pkg;
 	}
 
+	/** A persistent solid-colour texture (4x4), e.g. the linear white default of the Principled master's data inputs:
+	 *  the engine's white square is sRGB, which a LinearColor sampler rejects. */
+	UTexture2D* SolidTexture(const FString& AssetPath, const FColor& C, bool bSRGB)
+	{
+		FString Name;
+		UPackage* Pkg = MakePackage(AssetPath, Name);
+		UTexture2D* T = FindObject<UTexture2D>(Pkg, *Name);
+		if (!T)
+		{
+			T = NewObject<UTexture2D>(Pkg, *Name, RF_Public | RF_Standalone | RF_Transactional);
+			FAssetRegistryModule::AssetCreated(T);
+		}
+		T->PreEditChange(nullptr);
+		TArray<FColor> Px;
+		Px.Init(C, 16);
+		T->Source.Init(4, 4, 1, 1, TSF_BGRA8, reinterpret_cast<const uint8*>(Px.GetData()));
+		T->SRGB = bSRGB;
+		T->CompressionSettings = TC_Default;
+		T->MipGenSettings = TMGS_NoMipmaps;
+		T->PostEditChange();
+		T->MarkPackageDirty();
+		return T;
+	}
+
+	/** Factor * dot(Tex, Mask): a scalar Principled input that is a constant (Tex = white, Mask = R) or one channel /
+	 *  the colour-to-float luminance (Mask 0.2126, 0.7152, 0.0722) of a linear data texture. */
+	UMaterialExpression* MaskedScalar(UMaterial* M, UTexture2D* LinearWhite, const FString& Prefix, float DefaultV, int32 X, int32 Y)
+	{
+		UMaterialExpressionTextureSampleParameter2D* Tex = NewExpr<UMaterialExpressionTextureSampleParameter2D>(M, X - 420, Y);
+		Tex->ParameterName = FName(Prefix + TEXT("Tex"));
+		Tex->Texture = LinearWhite;
+		Tex->SamplerType = SAMPLERTYPE_LinearColor;
+		// Offset 1 with a negated Mask = 1 - channel (a cut-out whose Transparent BSDF is the Mix's second input)
+		return Custom(M, TEXT("return F * (O + dot(T, K));"), CMOT_Float1, {
+			{ TEXT("T"), Tex },
+			{ TEXT("K"), VectorParam(M, FName(Prefix + TEXT("Mask")), FLinearColor(1.f, 0.f, 0.f, 0.f), X - 420, Y + 100) },
+			{ TEXT("O"), ScalarParam(M, FName(Prefix + TEXT("Offset")), 0.f, X - 420, Y + 220) },
+			{ TEXT("F"), ScalarParam(M, FName(Prefix), DefaultV, X - 420, Y + 160) } }, X, Y);
+	}
+
 	/** Standard textured inputs: BaseColorTex * BaseColorTint, NormalTex, Roughness. Returns the base colour node. */
 	UMaterialExpression* TexturedInputs(UMaterial* M, float DefaultRoughness, float DefaultSpecular, bool bConnectSpecular = true)
 	{
@@ -175,9 +215,10 @@ namespace
 		RoughTex->ParameterName = TEXT("RoughnessTex");
 		RoughTex->Texture = LoadObject<UTexture2D>(nullptr, TEXT("/Engine/EngineMaterials/BaseFlattenLinearColor.BaseFlattenLinearColor"));
 		RoughTex->SamplerType = SAMPLERTYPE_LinearColor;
-		UMaterialExpressionMultiply* RoughMul = NewExpr<UMaterialExpressionMultiply>(M, -800, 420);
-		RoughMul->A.Connect(2, RoughTex); // G channel
-		RoughMul->B.Connect(0, RoughS);
+		// channel from RoughnessMask (materials.json binding); the default G is the glTF metallicRoughness layout
+		UMaterialExpression* RoughMul = Custom(M, TEXT("return F * dot(T, K);"), CMOT_Float1, {
+			{ TEXT("T"), RoughTex }, { TEXT("F"), RoughS },
+			{ TEXT("K"), VectorParam(M, TEXT("RoughnessMask"), FLinearColor(0.f, 1.f, 0.f, 0.f), -1200, 560) } }, -800, 420);
 		UMaterialExpressionStaticSwitchParameter* UseRough = NewExpr<UMaterialExpressionStaticSwitchParameter>(M, -560, 420);
 		UseRough->ParameterName = TEXT("UseRoughnessTex");
 		UseRough->DefaultValue = false;
@@ -683,6 +724,42 @@ UMaterial* UCatEditorLibrary::BuildMasterMaterial(ECatMasterMaterial Kind, const
 			{ TEXT("P"), ScalarParam(M, TEXT("SheenP"), 2.16f, -900, -880) } }, -300, -300), MP_BaseColor);
 		break;
 	}
+	case ECatMasterMaterial::Principled:
+	{
+		// Blender Principled BSDF, every input set per instance from materials.json (tools/ue_build_world.py). No
+		// static switches: unbound textures sample the white / flat defaults, so all instances share one shader per
+		// blend mode / shading model (the instance overrides) instead of a permutation per combination of maps.
+		M->SetUsageByFlag(MATUSAGE_InstancedStaticMeshes, true);  // neighbourhood ISMs
+		// translucent instances (Principled Alpha / Transparent mixes) are lit per pixel like the surfaces around
+		// them; the volumetric default reads as self-lit under Lumen (bulb covers, soap bottles, acrylic)
+		M->TranslucencyLightingMode = TLM_SurfacePerPixelLighting;
+		UTexture2D* LinearWhite = SolidTexture(TEXT("/Game/Materials/Textures/T_LinearWhite"), FColor::White, false);
+		UMaterialExpressionTextureSampleParameter2D* BaseTex = TexParam(M, TEXT("BaseColorTex"), false, -1300, -400);
+		UMaterialExpressionVectorParameter* Tint = VectorParam(M, TEXT("BaseColorTint"), FLinearColor::White, -1300, -200);
+		UMaterialExpressionMultiply* Base = Mul(M, BaseTex, Tint, -800, -320);
+		Connect(Base, MP_BaseColor);
+		Connect(MaskedScalar(M, LinearWhite, TEXT("Metallic"), 0.f, -800, -120), MP_Metallic);
+		Connect(MaskedScalar(M, LinearWhite, TEXT("Roughness"), 0.5f, -800, 100), MP_Roughness);
+		// Specular = F0(IOR) x 2 x Specular IOR Level / 0.08: a textured level is SpecularTex x that factor
+		Connect(MaskedScalar(M, LinearWhite, TEXT("Specular"), 0.5f, -800, 300), MP_Specular);
+		// tangent-space normal map at the Blender Normal Map strength (xy scaled)
+		UMaterialExpressionTextureSampleParameter2D* NormTex = TexParam(M, TEXT("NormalTex"), true, -1300, 420);
+		Connect(Custom(M, TEXT("return float3(N.xy * S, N.z);"), CMOT_Float3,
+			{ { TEXT("N"), NormTex }, { TEXT("S"), ScalarParam(M, TEXT("NormalScale"), 1.f, -1300, 520) } }, -800, 440), MP_Normal);
+		// emission: EmissionColor carries Blender's colour x strength in UE units (the build scales it)
+		UMaterialExpressionTextureSampleParameter2D* EmTex = TexParam(M, TEXT("EmissionTex"), false, -1300, 620);
+		Connect(Mul(M, EmTex, VectorParam(M, TEXT("EmissionColor"), FLinearColor::Black, -1300, 720), -800, 640), MP_EmissiveColor);
+		// coverage: Principled Alpha x camera-ray Transparent mix; used by Masked / Translucent instance overrides
+		UMaterialExpression* Opacity = MaskedScalar(M, LinearWhite, TEXT("Opacity"), 1.f, -800, 820);
+		Connect(Opacity, MP_Opacity);
+		Connect(Opacity, MP_OpacityMask);
+		// ClearCoat shading model (coat weight / roughness) and Subsurface / TwoSidedFoliage (translucent lobe colour)
+		Connect(ScalarParam(M, TEXT("ClearCoat"), 0.f, -800, 1000), MP_CustomData0);
+		Connect(ScalarParam(M, TEXT("ClearCoatRoughness"), 0.03f, -800, 1060), MP_CustomData1);
+		Connect(Mul(M, TexParam(M, TEXT("SubsurfaceTex"), false, -1300, 1180),
+			VectorParam(M, TEXT("SubsurfaceColor"), FLinearColor::Black, -1300, 1120), -800, 1120), MP_SubsurfaceColor);
+		break;
+	}
 	case ECatMasterMaterial::OpaqueTextured:
 	default:
 		TexturedInputs(M, 0.6f, 0.5f);
@@ -694,6 +771,26 @@ UMaterial* UCatEditorLibrary::BuildMasterMaterial(ECatMasterMaterial Kind, const
 	M->MarkPackageDirty();
 	UE_LOG(LogCatEditor, Display, TEXT("Built master material %s (%d)"), *AssetPath, (int32)Kind);
 	return M;
+}
+
+void UCatEditorLibrary::SetInstanceOverrides(UMaterialInstanceConstant* MI, int32 BlendMode, bool bTwoSided, int32 ShadingModel, float OpacityMaskClip)
+{
+	if (!MI)
+	{
+		return;
+	}
+	MI->PreEditChange(nullptr);
+	FMaterialInstanceBasePropertyOverrides& O = MI->BasePropertyOverrides;
+	O.bOverride_BlendMode = true;
+	O.BlendMode = static_cast<EBlendMode>(BlendMode);
+	O.bOverride_TwoSided = true;
+	O.TwoSided = bTwoSided;
+	O.bOverride_ShadingModel = true;
+	O.ShadingModel = static_cast<EMaterialShadingModel>(ShadingModel);
+	O.bOverride_OpacityMaskClipValue = true;
+	O.OpacityMaskClipValue = OpacityMaskClip;
+	MI->PostEditChange();
+	MI->MarkPackageDirty();
 }
 
 UTexture* UCatEditorLibrary::FindBaseColorTexture(UMaterialInterface* Source, FLinearColor& OutFactor)

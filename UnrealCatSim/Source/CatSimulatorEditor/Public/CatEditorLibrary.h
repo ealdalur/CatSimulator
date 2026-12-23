@@ -37,7 +37,9 @@ enum class ECatMasterMaterial : uint8
 	SkyDome,            // unlit IsSky dome: SkyCube (long-lat cubemap, rotated -90 deg to the exporter's +X-centred bake) * SkyScale
 	ViewTransform,      // post-process, replaces the tonemapper: exposure, then Blender's view transform (AgX + look) from a baked 3D LUT strip
 	FabricSheen,        // DefaultLit textured master + Cycles microfibre sheen as an energy-conserving view-dependent layer
-	FrostedPanePT       // path-tracer twin of the frosted window: masked TwoSidedFoliage (Lambertian transmission), camera/glossy rays only
+	FrostedPanePT,      // path-tracer twin of the frosted window: masked TwoSidedFoliage (Lambertian transmission), camera/glossy rays only
+	Principled          // Blender Principled BSDF from materials.json: every input Factor x dot(Tex, Mask), no static switches;
+	                    // blend mode / two-sided / shading model (ClearCoat, TwoSidedFoliage, Subsurface) per instance override
 };
 
 UCLASS()
@@ -52,6 +54,11 @@ public:
 	/** Material instance of Parent that copies base colour / normal / roughness from an imported (glTF) material. */
 	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
 	static UMaterialInstanceConstant* MakeInstanceFrom(UMaterialInterface* Source, UMaterialInterface* Parent, const FString& AssetPath);
+
+	/** Instance overrides of the parent's blend mode (EBlendMode value), two-sidedness, shading model
+	 *  (EMaterialShadingModel value) and opacity mask clip value. */
+	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
+	static void SetInstanceOverrides(UMaterialInstanceConstant* MI, int32 BlendMode, bool bTwoSided, int32 ShadingModel, float OpacityMaskClip = 0.5f);
 
 	/** Best-effort base colour texture / factor of an imported material (glTF MI parameters or used textures). */
 	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
