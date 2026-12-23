@@ -123,6 +123,7 @@ void ACatPlayerController::SetupInputComponent()
 	EIC->BindAction(IA_Sprint, ETriggerEvent::Started, this, &ACatPlayerController::OnSprintStart);
 	EIC->BindAction(IA_Sprint, ETriggerEvent::Completed, this, &ACatPlayerController::OnSprintStop);
 	EIC->BindAction(IA_Jump, ETriggerEvent::Started, this, &ACatPlayerController::OnJump);
+	EIC->BindAction(IA_Jump, ETriggerEvent::Completed, this, &ACatPlayerController::OnJumpReleased);
 	EIC->BindAction(IA_Crouch, ETriggerEvent::Started, this, &ACatPlayerController::OnCrouch);
 	EIC->BindAction(IA_Swipe, ETriggerEvent::Started, this, &ACatPlayerController::OnSwipe);
 	EIC->BindAction(IA_Social, ETriggerEvent::Started, this, &ACatPlayerController::OnSocial);
@@ -334,7 +335,12 @@ void ACatPlayerController::OnSprintStop()
 
 void ACatPlayerController::OnJump()
 {
-	if (ACatCharacter* C = Cast<ACatCharacter>(GetPawn())) C->RequestJump();
+	if (ACatCharacter* C = Cast<ACatCharacter>(GetPawn())) C->PressJump();
+}
+
+void ACatPlayerController::OnJumpReleased()
+{
+	if (ACatCharacter* C = Cast<ACatCharacter>(GetPawn())) C->ReleaseJump();
 }
 
 void ACatPlayerController::OnCrouch()

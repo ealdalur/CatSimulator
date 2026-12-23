@@ -46,6 +46,8 @@ run_game.bat                 :: /Game/Maps/MainHouse7931 -game -dx12
 | `/verify` | Run the Phase 6 in-map verification (see below). |
 | `/gfxaudit` | Run the graphics audit: Cycles references (if missing), game captures in both modes, comparison report (see below). |
 | `/rerender` | With `/gfxaudit`: re-render the Cycles references even if they exist. |
+| `/lowmem` | Low-memory world build: 2 shader compilers and Unreal's parallel mesh builds capped at 3 GB. Slower, but it does not run a 16 GB machine (or an integrated GPU that shares that RAM) out of memory. On automatically with 16 GB of RAM or less. |
+| `/nolowmem` | Full-speed world build even with 16 GB of RAM or less. |
 
 Logs go to `tools/logs/`.
 
@@ -109,7 +111,7 @@ The builder is idempotent. An asset folder that already has content is skipped u
 | Enter / Space | Confirm the cat |
 | WASD / mouse or arrow keys | Move / look. The arrow keys orbit the camera like the mouse (for laptops without one). |
 | Shift | Sprint |
-| Space | Jump. Aim at a perch: a ballistic arc with a landing ring is shown. |
+| Space | Jump: hold to charge (a tap is the smallest hop, 1 s is full strength) and release to leap. While held, the predicted path is drawn, ending in a green cross where the cat lands (red: it hits a wall). The camera pitch sets the launch angle (look up for a higher, steeper leap; level for a long, flat one). A walk or run carries into the jump. Crouched, the same charge makes a pounce: a lower, flatter, longer leap (the cat stands up as it leaves when there is room). |
 | C | Crouch; lets the cat fit under beds and tables |
 | Left mouse | Paw swipe: doors, props, other cats (fights), easter eggs |
 | E | Social (groom / headbutt) |

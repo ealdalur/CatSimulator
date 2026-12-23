@@ -47,6 +47,7 @@ private:
 	void OnSprintStart();
 	void OnSprintStop();
 	void OnJump();
+	void OnJumpReleased();
 	void OnCrouch();
 	void OnSwipe();
 	void OnSocial();

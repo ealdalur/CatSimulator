@@ -102,6 +102,8 @@ public:
 	/** Full-body one-shot over the base; returns the clip length in seconds (0 if missing). */
 	float PlayAction(ECatClip Clip, float BlendIn = 0.08f, float BlendOut = 0.15f, float PlayRate = 1.f);
 	void StopAction(float BlendOut = 0.15f);
+	/** Keep the current action at its last frame (no automatic blend-out) until StopAction or another action. */
+	void HoldAction() { bHoldAction = true; }
 	/** Upper-body masked one-shot (Spine_02..Chest..Paw_L/R). */
 	float PlayUpperBody(ECatClip Clip, float PlayRate = 1.f);
 
@@ -151,6 +153,7 @@ private:
 	float IdleTime = 0.f;
 	ECatClip AirClip = ECatClip::Jump_Apex_Glide;
 	float ActionBlendOut = 0.15f;
+	bool bHoldAction = false;
 
 	// procedural state (game thread)
 	float PelvisPitch = 0.f;

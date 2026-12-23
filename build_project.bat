@@ -3,7 +3,11 @@ rem ============================================================================
 rem  Cat Simulator - one-shot build driver (all paths relative to this file).
 rem
 rem    build_project.bat [/reexport] [/noexport] [/noworld] [/reimport] [/nogame] [/test] [/verify]
-rem                      [/gfxaudit] [/rerender]
+rem                      [/gfxaudit] [/rerender] [/lowmem] [/nolowmem]
+rem
+rem    Low-memory mode (automatic with 16 GB of RAM or less; force with /lowmem, turn off with /nolowmem): the world
+rem    builder runs 2 shader compilers instead of one per core minus 3, and caps the memory of Unreal's parallel mesh
+rem    builds at 3 GB. Slower, but it does not run the machine (and an integrated GPU that shares its RAM) out of memory.
 rem
 rem    1. Blender export   tools\export_to_unreal.py  (only when RawImports is missing, or /reexport).
 rem                        Models\House\house_replica.blend is opened read-only and never saved.
@@ -39,6 +43,7 @@ set "DO_VERIFY=0"
 set "DO_GFX=0"
 set "DO_RERENDER=0"
 set "CATSIM_REIMPORT="
+set "LOWMEM=auto"
 :parse
 if "%~1"=="" goto parsed
 if /i "%~1"=="/reexport" set "DO_EXPORT=1"
@@ -50,6 +55,8 @@ if /i "%~1"=="/test"     set "DO_TEST=1"
 if /i "%~1"=="/verify"   set "DO_VERIFY=1"
 if /i "%~1"=="/gfxaudit" set "DO_GFX=1"
 if /i "%~1"=="/rerender" set "DO_RERENDER=1"
+if /i "%~1"=="/lowmem"   set "LOWMEM=1"
+if /i "%~1"=="/nolowmem" set "LOWMEM=0"
 shift
 goto parse
 :parsed
@@ -69,6 +76,25 @@ if defined BLENDER echo [build] Blender       : "%BLENDER%"
 set "UBT_BUILD=%UE_ROOT%\Engine\Build\BatchFiles\Build.bat"
 set "UE_CMD=%UE_ROOT%\Engine\Binaries\Win64\UnrealEditor-Cmd.exe"
 set "UE_EDITOR=%UE_ROOT%\Engine\Binaries\Win64\UnrealEditor.exe"
+
+rem ---------------------------------------------------------------- memory mode
+set "RAM_GB="
+for /f "usebackq delims=" %%M in (`powershell -NoProfile -Command "[int][math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)"`) do set "RAM_GB=%%M"
+if "%LOWMEM%"=="auto" (
+    set "LOWMEM=0"
+    if defined RAM_GB if !RAM_GB! LEQ 16 set "LOWMEM=1"
+)
+set "UE_MEM_ARGS="
+if "%LOWMEM%"=="1" (
+    rem Unreal starts logical cores minus NumUnusedShaderCompilingThreads shader compile workers: leave all but 2 unused.
+    rem Editor.AsyncAssetCompilationMaxMemoryUsage, in GB, makes the mesh builder lower its concurrency to stay under it.
+    set /a SCW_UNUSED=NUMBER_OF_PROCESSORS-2
+    if !SCW_UNUSED! LSS 0 set "SCW_UNUSED=0"
+    set "UE_MEM_ARGS=-ini:Engine:[DevOptions.Shaders]:NumUnusedShaderCompilingThreads=!SCW_UNUSED!,[ConsoleVariables]:Editor.AsyncAssetCompilationMaxMemoryUsage=3"
+    echo [build] Low-memory mode ^(!RAM_GB! GB RAM^): 2 shader compilers, mesh builds capped at 3 GB - slower, but stays in memory
+) else (
+    echo [build] Memory      : !RAM_GB! GB RAM - full-speed build ^(use /lowmem to build with less memory^)
+)
 
 rem ---------------------------------------------------------------- 1. Blender export
 if "%DO_EXPORT%"=="auto" (
@@ -120,7 +146,7 @@ if "%DO_WORLD%"=="1" (
     pushd "%PROJ_DIR%"
     rem The commandlet exit code counts Interchange's informational glTF material messages as errors;
     rem success is judged from the saved map and the builder report instead.
-    "%UE_CMD%" "%UPROJECT%" -run=pythonscript -script="%ROOT%\tools\ue_build_world.py" -unattended -nosplash -AllowCommandletRendering -stdout -FullStdOutLogOutput > "%LOGDIR%\ue_build_world.log" 2>&1
+    "%UE_CMD%" "%UPROJECT%" -run=pythonscript -script="%ROOT%\tools\ue_build_world.py" -unattended -nosplash -AllowCommandletRendering !UE_MEM_ARGS! -stdout -FullStdOutLogOutput > "%LOGDIR%\ue_build_world.log" 2>&1
     popd
     if not exist "%PROJ_DIR%\Content\Maps\MainHouse7931.umap" (
         echo [build] ERROR: world builder did not save the map, see tools\logs\ue_build_world.log

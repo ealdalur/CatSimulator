@@ -2,12 +2,11 @@
 #include "CatCharacter.h"
 #include "CatAnimInstance.h"
 #include "Components/CapsuleComponent.h"
-#include "Components/StaticMeshComponent.h"
 #include "GameFramework/CharacterMovementComponent.h"
-#include "GameFramework/Controller.h"
+#include "GameFramework/PlayerController.h"
 #include "Engine/World.h"
 #include "CollisionQueryParams.h"
-#include "DrawDebugHelpers.h"
+#include "InputCoreTypes.h"
 
 UCatJumpComponent::UCatJumpComponent()
 {
@@ -23,6 +22,8 @@ void UCatJumpComponent::BeginPlay()
 		SavedAirControl = C->GetCharacterMovement()->AirControl;
 		SavedBrakingFalling = C->GetCharacterMovement()->BrakingDecelerationFalling;
 		SavedLateralFriction = C->GetCharacterMovement()->FallingLateralFriction;
+		// tick after the movement so the predicted path starts where the cat is this frame (no trailing at a run)
+		AddTickPrerequisiteComponent(C->GetCharacterMovement());
 	}
 }
 
@@ -44,10 +45,15 @@ FVector UCatJumpComponent::AimDirection() const
 	{
 		return FVector::ForwardVector;
 	}
+	// the WASD direction (camera-relative) when steering, otherwise where the camera looks
+	const FVector In = C->GetCharacterMovement()->GetCurrentAcceleration().GetSafeNormal2D();
+	if (!In.IsNearlyZero())
+	{
+		return In;
+	}
 	if (C->IsPlayerCat() && C->GetController())
 	{
-		const FRotator R(0.f, C->GetController()->GetControlRotation().Yaw, 0.f);
-		return R.Vector();
+		return FRotator(0.f, C->GetController()->GetControlRotation().Yaw, 0.f).Vector();
 	}
 	return C->GetActorForwardVector().GetSafeNormal2D();
 }
@@ -100,144 +106,266 @@ bool UCatJumpComponent::IsArcClear(const FVector& StartFeet, const FVector& V, f
 	return true;
 }
 
-bool UCatJumpComponent::ProbePerchAt(const FVector& FeetStart, const FVector& Probe, FCatPerchCandidate& Out) const
+// ---- charged jump ---------------------------------------------------------------------------------------------
+
+float UCatJumpComponent::GetCharge01() const
 {
-	UWorld* W = GetWorld();
-	const ACatCharacter* C = Cat();
-	FCollisionQueryParams Q(SCENE_QUERY_STAT(CatPerchProbe), true, C);
-	const float Bottom = FeetStart.Z + MinGain;
-	float Z = FeetStart.Z + MaxGain + 30.f;
-	for (int32 Iter = 0; Iter < 8 && Z > Bottom; ++Iter)
+	if (!bCharging)
 	{
-		FHitResult Hit;
-		if (!W->LineTraceSingleByChannel(Hit, FVector(Probe.X, Probe.Y, Z), FVector(Probe.X, Probe.Y, Bottom), ECC_Visibility, Q))
-		{
-			return false;
-		}
-		const float Gain = Hit.ImpactPoint.Z - FeetStart.Z;
-		if (Hit.ImpactNormal.Z >= MinNormalZ && Gain <= MaxGain && Gain >= MinGain)
-		{
-			// overhead clearance
-			const FVector Base = Hit.ImpactPoint + FVector(0, 0, 9.f);
-			const bool bBlocked = W->SweepTestByChannel(Base, Base + FVector(0, 0, FMath::Max(1.f, MinClearance - 8.f)), FQuat::Identity,
-				ECC_Visibility, FCollisionShape::MakeSphere(8.f), Q);
-			if (!bBlocked)
-			{
-				Out.bValid = true;
-				Out.Location = Hit.ImpactPoint;
-				Out.Normal = Hit.ImpactNormal;
-				Out.Gain = Gain;
-				Out.Component = Hit.GetComponent();
-				return true;
-			}
-		}
-		Z = Hit.ImpactPoint.Z - 1.5f;
+		return 0.f;
 	}
-	return false;
+	return FMath::Clamp((ChargeHeld - TapTime) / FMath::Max(0.01f, FullChargeTime - TapTime), 0.f, 1.f);
 }
 
-FCatPerchCandidate UCatJumpComponent::ScanForPerch(const FVector& Aim) const
+float UCatJumpComponent::LaunchElevationDeg() const
 {
-	FCatPerchCandidate Best;
 	const ACatCharacter* C = Cat();
-	if (!C || !GetWorld())
+	if (!C || !C->IsPlayerCat() || !C->GetController())
 	{
-		return Best;
+		return DefaultElevationDeg;
 	}
-	const FVector Feet = FeetLocation();
-	float CamPitch = 0.f;
-	if (C->IsPlayerCat() && C->GetController())
+	// + pitch = the camera looks up: a steeper, higher leap; a level camera gives a flat, long one
+	const double Pitch = FRotator::NormalizeAxis(C->GetController()->GetControlRotation().Pitch);
+	// crouched: the same camera control over a lower band - a flat, long pounce
+	return (float)FMath::GetMappedRangeValueClamped(CameraPitchRange, C->bIsCrouched ? PounceElevationRange : LaunchElevationRange, Pitch);
+}
+
+FVector UCatJumpComponent::ChargedLaunchVelocity(float Charge01) const
+{
+	const ACatCharacter* C = Cat();
+	if (!C)
 	{
-		CamPitch = FRotator::NormalizeAxis(C->GetController()->GetControlRotation().Pitch);
+		return FVector::ZeroVector;
 	}
-	const float PitchBias = FMath::Sin(FMath::DegreesToRadians(FMath::Clamp(CamPitch, -65.f, 75.f)));
-	static const float Yaws[] = { 0.f, -11.f, 11.f, -22.f, 22.f };
-	static const float Dists[] = { 45.f, 75.f, 110.f, 150.f, 190.f, 225.f, 260.f };
-	for (float YawOff : Yaws)
+	const UCharacterMovementComponent* Move = C->GetCharacterMovement();
+	const float ElevDeg = LaunchElevationDeg();
+	float Speed = 0.f;
+	if (C->bIsCrouched)
 	{
-		if (FMath::Abs(YawOff) > ScanHalfAngleDeg + 0.1f)
-		{
-			continue;
-		}
-		const FVector Dir = Aim.RotateAngleAxis(YawOff, FVector::UpVector).GetSafeNormal2D();
-		for (float D : Dists)
-		{
-			if (D > MaxReach)
-			{
-				continue;
-			}
-			FCatPerchCandidate Cand;
-			if (!ProbePerchAt(Feet, Feet + Dir * D, Cand))
-			{
-				continue;
-			}
-			const bool bElevated = Cand.Gain >= ElevatedThreshold || Cand.Gain <= -40.f;
-			if (!bElevated)
-			{
-				continue;
-			}
-			FVector V = FVector::ZeroVector; float T = 0.f, Apex = 0.f;
-			if (!SolveBallistic(Feet, Cand.Location, CatGravity_Static(), 26.f, V, T, Apex))
-			{
-				continue;
-			}
-			bool bClear = IsArcClear(Feet, V, T);
-			if (!bClear && SolveBallistic(Feet, Cand.Location, CatGravity_Static(), 42.f, V, T, Apex))
-			{
-				bClear = IsArcClear(Feet, V, T);
-			}
-			if (!bClear)
-			{
-				continue;
-			}
-			Cand.Score = 100.f + Cand.Gain * (0.15f + 0.6f * PitchBias) - FMath::Abs(YawOff) * 1.2f - D * 0.08f;
-			if (!Best.bValid || Cand.Score > Best.Score)
-			{
-				Best = Cand;
-			}
-		}
+		Speed = FMath::Lerp(MinPounceSpeed, MaxPounceSpeed, FMath::Clamp(Charge01, 0.f, 1.f));
 	}
-	return Best;
+	else
+	{
+		// steep leaps get more top speed, eased in (squared) so flat and medium jumps stay as they were
+		const float Steep = FMath::Square(FMath::Clamp((ElevDeg - (float)LaunchElevationRange.X) / FMath::Max(1.f, (float)(LaunchElevationRange.Y - LaunchElevationRange.X)), 0.f, 1.f));
+		const float TopSpeed = FMath::Lerp(MaxLaunchSpeed, MaxLaunchSpeedSteep, Steep);
+		Speed = FMath::Lerp(MinLaunchSpeed, TopSpeed, FMath::Clamp(Charge01, 0.f, 1.f));
+	}
+	const float Elev = FMath::DegreesToRadians(ElevDeg);
+	FVector V = AimDirection() * (Speed * FMath::Cos(Elev)) + FVector(0.f, 0.f, Speed * FMath::Sin(Elev));
+	if (Move->IsMovingOnGround())
+	{
+		// a jump from a walk or a run starts with that speed: it adds to the leap's forward travel
+		V += FVector(Move->Velocity.X, Move->Velocity.Y, 0.f) * MomentumCarry;
+	}
+	return V;
+}
+
+bool UCatJumpComponent::BeginCharge()
+{
+	ACatCharacter* C = Cat();
+	if (!C || bMantling || bAnticipating)
+	{
+		return false;
+	}
+	// crouched, the same charge makes a pounce (see ChargedLaunchVelocity); a press in the air starts charging too: the jump goes off when Space is released on the ground
+	bCharging = true;
+	ChargeHeld = 0.f;
+	bHasTrajectory = false;
+	return true;
+}
+
+bool UCatJumpComponent::ReleaseCharge()
+{
+	if (!bCharging)
+	{
+		return false;
+	}
+	const float Charge = GetCharge01();
+	CancelCharge();
+	return LaunchCharged(Charge);
+}
+
+void UCatJumpComponent::CancelCharge()
+{
+	SetChargePose(false);
+	bCharging = false;
+	ChargeHeld = 0.f;
+	bHasTrajectory = false;
+	Trajectory.Reset();
+	TrajectoryEnd = ECatJumpPathEnd::None;
 }
 
 bool UCatJumpComponent::RequestJump()
 {
+	return LaunchCharged(0.f);
+}
+
+bool UCatJumpComponent::LaunchCharged(float Charge01)
+{
 	ACatCharacter* C = Cat();
-	if (!C || bAnticipating || bMantling)
+	if (!C || bMantling || bAnticipating || !C->GetCharacterMovement()->IsMovingOnGround())
 	{
 		return false;
 	}
-	UCharacterMovementComponent* Move = C->GetCharacterMovement();
-	if (!Move->IsMovingOnGround())
+	const FVector V = ChargedLaunchVelocity(Charge01);
+	const FVector Dir = V.GetSafeNormal2D();
+	if (!Dir.IsNearlyZero())
 	{
-		return false;
+		C->SetActorRotation(FRotator(0.f, Dir.Rotation().Yaw, 0.f));
 	}
+	bTargetIsPerch = false;
+	NumChargedJumps++;
 	if (C->bIsCrouched)
 	{
-		// lunge pounce from crouch
-		return Pounce(AimDirection(), 210.f);
+		// a pounce stands up as it leaves when there is room (the movement component un-crouches before it applies
+		// the launch, from the raised centre the prediction used); under a bed it stays low and flies crouched
+		FVector Center; FCollisionShape Shape; float HalfH = 0.f;
+		if (LaunchStance(Center, Shape, HalfH))
+		{
+			C->UnCrouch();
+		}
+		if (UCatAnimInstance* A = C->GetCatAnim())
+		{
+			A->PlayAction(ECatClip::Fight_Lunge_Pounce, 0.04f, 0.12f, 1.f);
+		}
 	}
-	if (C->IsPlayerCat())
-	{
-		Perch = ScanForPerch(AimDirection());
-	}
-	if (Perch.bValid)
-	{
-		return JumpToLocation(Perch.Location);
-	}
-	// responsive free athletic leap
-	const FVector V2D = Move->Velocity.GetSafeNormal2D() * FMath::Max(Move->Velocity.Size2D(), 60.f);
-	PendingVelocity = FVector(V2D.X, V2D.Y, FreeJumpZVelocity);
-	bPendingBallistic = false;
-	bTargetIsPerch = false;
-	bAnticipating = true;
-	AnticipationLeft = 0.05f;
-	if (UCatAnimInstance* A = C->GetCatAnim())
-	{
-		A->PlayAction(ECatClip::Jump_Anticipation, 0.04f, 0.05f, A->GetClipLength(ECatClip::Jump_Anticipation) / 0.12f);
-	}
+	// ballistic: no air control or air friction, so the cat flies exactly the predicted path
+	Launch(V, true);
 	return true;
 }
+
+bool UCatJumpComponent::LaunchStance(FVector& OutCenter, FCollisionShape& OutShape, float& OutHalfH) const
+{
+	const ACatCharacter* C = Cat();
+	const UCapsuleComponent* Cap = C->GetCapsuleComponent();
+	OutCenter = C->GetActorLocation();
+	OutShape = Cap->GetCollisionShape();
+	OutHalfH = Cap->GetScaledCapsuleHalfHeight();
+	if (!C->bIsCrouched || !GetWorld())
+	{
+		return false;
+	}
+	// the standing capsule, its base where the crouched one's is - free of everything?
+	const float StandHalf = C->GetDefaultHalfHeight();
+	const FVector StandCenter = OutCenter + FVector(0.f, 0.f, StandHalf - OutHalfH);
+	FCollisionQueryParams Q(SCENE_QUERY_STAT(CatPounceStand), false, C);
+	FCollisionResponseParams R;
+	Cap->InitSweepCollisionParams(Q, R);
+	const FCollisionShape Stand = FCollisionShape::MakeCapsule(ACatCharacter::StandRadius - 0.5f, StandHalf - 0.5f);
+	if (GetWorld()->OverlapBlockingTestByChannel(StandCenter, FQuat::Identity, Cap->GetCollisionObjectType(), Stand, Q, R))
+	{
+		return false;
+	}
+	OutCenter = StandCenter;
+	OutShape = FCollisionShape::MakeCapsule(ACatCharacter::StandRadius, StandHalf);
+	OutHalfH = StandHalf;
+	return true;
+}
+
+void UCatJumpComponent::SetChargePose(bool bOn)
+{
+	if (bOn == bChargePose)
+	{
+		return;
+	}
+	bChargePose = bOn;
+	UCatAnimInstance* A = Cat() ? Cat()->GetCatAnim() : nullptr;
+	if (!A)
+	{
+		return;
+	}
+	if (bOn)
+	{
+		// coil into the take-off crouch over 0.3 s and hold it until Space is released
+		const float Len = A->GetClipLength(ECatClip::Jump_Anticipation);
+		if (A->PlayAction(ECatClip::Jump_Anticipation, 0.08f, 0.12f, Len > 0.f ? Len / 0.3f : 1.f) > 0.f)
+		{
+			A->HoldAction();
+		}
+	}
+	else if (A->GetActionClip() == ECatClip::Jump_Anticipation)
+	{
+		A->StopAction(0.12f);
+	}
+}
+
+void UCatJumpComponent::UpdateCharge(float Dt)
+{
+	ACatCharacter* C = Cat();
+	UCharacterMovementComponent* Move = C->GetCharacterMovement();
+	ChargeHeld += Dt;
+	// the release was lost (paused, menu or selection took the input): drop the charge rather than jump later
+	if (const APlayerController* PC = Cast<APlayerController>(C->GetController()))
+	{
+		if (!PC->IsInputKeyDown(EKeys::SpaceBar))
+		{
+			CancelCharge();
+			return;
+		}
+	}
+	bHasTrajectory = Move->IsMovingOnGround() && !bMantling;
+	if (!bHasTrajectory)
+	{
+		SetChargePose(false);
+		return;
+	}
+	PredictTrajectory(ChargedLaunchVelocity(GetCharge01()));
+	// standing still: coil and turn to the aim; on the move the gait keeps going so the jump leaves from a run
+	const bool bStanding = Move->Velocity.Size2D() < 40.f && Move->GetCurrentAcceleration().IsNearlyZero();
+	SetChargePose(bStanding && !C->bIsCrouched); // crouched, the stalk pose is already the coil
+	if (bStanding)
+	{
+		const FRotator Want(0.f, AimDirection().Rotation().Yaw, 0.f);
+		C->SetActorRotation(FMath::RInterpTo(C->GetActorRotation(), Want, Dt, 10.f));
+	}
+}
+
+void UCatJumpComponent::PredictTrajectory(const FVector& V)
+{
+	Trajectory.Reset();
+	TrajectoryEnd = ECatJumpPathEnd::None;
+	TrajectoryEndNormal = FVector::UpVector;
+	ACatCharacter* C = Cat();
+	UWorld* W = GetWorld();
+	if (!C || !W)
+	{
+		return;
+	}
+	const UCharacterMovementComponent* Move = C->GetCharacterMovement();
+	const UCapsuleComponent* Cap = C->GetCapsuleComponent();
+	// the capsule the flight will have: a pounce stands up as it leaves (when there is room)
+	FVector Start; FCollisionShape Shape; float HalfH = 0.f;
+	LaunchStance(Start, Shape, HalfH);
+	const FVector Down(0.f, 0.f, HalfH);
+	// sweep the cat's own capsule with the movement component's channel and responses, as the real flight will
+	FCollisionQueryParams Q(SCENE_QUERY_STAT(CatJumpPredict), false, C);
+	FCollisionResponseParams R;
+	Cap->InitSweepCollisionParams(Q, R);
+	const ECollisionChannel Channel = Cap->GetCollisionObjectType();
+	const float GZ = Move->GetGravityZ();
+	FVector Prev = Start;
+	Trajectory.Add(Start - Down);
+	constexpr float Step = 1.f / 30.f;
+	const int32 Steps = FMath::CeilToInt(PredictTime / Step);
+	for (int32 I = 1; I <= Steps; ++I)
+	{
+		const float T = Step * (float)I;
+		const FVector P = Start + V * T + FVector(0.f, 0.f, 0.5f * GZ * T * T);
+		FHitResult Hit;
+		if (W->SweepSingleByChannel(Hit, Prev, P, FQuat::Identity, Channel, Shape, Q, R) && !Hit.bStartPenetrating)
+		{
+			Trajectory.Add(Hit.Location - Down);
+			TrajectoryEnd = Move->IsWalkable(Hit) ? ECatJumpPathEnd::Landing : ECatJumpPathEnd::Blocked;
+			TrajectoryEndNormal = Hit.ImpactNormal;
+			return;
+		}
+		Trajectory.Add(P - Down);
+		Prev = P;
+	}
+}
+
+// ---- exact jumps (AI, verification), fight moves, mantle ----------------------------------------------------
 
 bool UCatJumpComponent::JumpToLocation(const FVector& TargetFeet, bool bSkipAnticipation)
 {
@@ -467,21 +595,6 @@ void UCatJumpComponent::UpdateMantle(float Dt)
 	}
 }
 
-void UCatJumpComponent::UpdateRing()
-{
-	ACatCharacter* C = Cat();
-	if (!C || !C->LandingRing)
-	{
-		return;
-	}
-	const bool bShow = C->IsPlayerCat() && Perch.bValid && C->GetCharacterMovement()->IsMovingOnGround() && !bAnticipating;
-	C->LandingRing->SetVisibility(bShow);
-	if (bShow)
-	{
-		C->LandingRing->SetWorldLocationAndRotation(Perch.Location + Perch.Normal * 0.6f, FRotationMatrix::MakeFromZ(Perch.Normal).ToQuat());
-	}
-}
-
 void UCatJumpComponent::TickComponent(float Dt, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
 	Super::TickComponent(Dt, TickType, ThisTickFunction);
@@ -494,10 +607,8 @@ void UCatJumpComponent::TickComponent(float Dt, ELevelTick TickType, FActorCompo
 	if (bMantling)
 	{
 		UpdateMantle(Dt);
-		UpdateRing();
-		return;
 	}
-	if (bAnticipating)
+	else if (bAnticipating)
 	{
 		AnticipationLeft -= Dt;
 		if (AnticipationLeft <= 0.f)
@@ -518,7 +629,7 @@ void UCatJumpComponent::TickComponent(float Dt, ELevelTick TickType, FActorCompo
 			}
 		}
 	}
-	if (Move->IsFalling())
+	if (!bMantling && Move->IsFalling())
 	{
 		AirTime += Dt;
 		if (AirTime > 0.06f && Move->Velocity.Z < 220.f && (!bInBallistic || AirTime > 0.25f))
@@ -526,18 +637,8 @@ void UCatJumpComponent::TickComponent(float Dt, ELevelTick TickType, FActorCompo
 			TryMantle();
 		}
 	}
-	if (bScanEnabled && C->IsPlayerCat() && Move->IsMovingOnGround() && !bAnticipating)
+	if (bCharging)
 	{
-		ScanTimer -= Dt;
-		if (ScanTimer <= 0.f)
-		{
-			ScanTimer = 0.1f;
-			Perch = ScanForPerch(AimDirection());
-		}
+		UpdateCharge(Dt);
 	}
-	else if (!Move->IsMovingOnGround())
-	{
-		Perch.bValid = false;
-	}
-	UpdateRing();
 }

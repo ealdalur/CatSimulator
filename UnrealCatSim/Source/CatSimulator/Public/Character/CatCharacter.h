@@ -15,7 +15,6 @@ class UCatPawSwipeComponent;
 class UCatCombatComponent;
 class UCatSocialComponent;
 class UCatSynthComponent;
-class UStaticMeshComponent;
 
 UCLASS()
 class CATSIMULATOR_API ACatCharacter : public ACharacter, public ICatInteractable
@@ -58,9 +57,6 @@ public:
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Cat")
 	TObjectPtr<UCatSynthComponent> Voice;
 
-	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Cat")
-	TObjectPtr<UStaticMeshComponent> LandingRing;
-
 	// ---- tuning ---------------------------------------------------------------------------
 	UPROPERTY(EditAnywhere, Category = "Cat|Movement") float TrotSpeed = 280.f;
 	UPROPERTY(EditAnywhere, Category = "Cat|Movement") float SprintSpeed = 560.f;
@@ -77,6 +73,9 @@ public:
 	static constexpr float StandRadius = 10.f;
 	// Belly crawl: 11 cm tall (+~2 cm floor float) and 11 cm wide, enough for the 13.4 cm gap under the master bed.
 	static constexpr float CrouchRadius = 5.5f;
+	/** Camera-arm collision probe radius standing / crouched (the crouched pivot is low: a 9 cm probe hits the floor). */
+	static constexpr float StandProbeSize = 9.f;
+	static constexpr float CrouchProbeSize = 4.f;
 
 	// ---- API ------------------------------------------------------------------------------
 	UFUNCTION(BlueprintCallable, Category = "Cat") void InitializeFromProfile();
@@ -87,7 +86,9 @@ public:
 	void SetWalking(bool bWalk);
 	void ToggleCrouch();
 	void SetCrouchHeld(bool bHeld);
-	bool RequestJump();
+	/** Space pressed / released: charge the jump while held, leap on release (fights: dodge / pounce on press). */
+	bool PressJump();
+	bool ReleaseJump();
 	bool RequestSwipe();
 	bool RequestSocial();
 	void CycleDance();
@@ -190,5 +191,6 @@ private:
 	bool bProfileApplied = false;
 	float IdleTimer = 0.f;
 	float CurrentArm = 145.f;
+	float CameraPivotZ = 0.f; // camera arm height over the capsule centre (keeps the view up while crouched)
 	bool bSelectionStaged = false;
 };

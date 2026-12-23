@@ -23,6 +23,8 @@ protected:
 	virtual TSharedRef<SWidget> RebuildWidget() override;
 	virtual void NativeConstruct() override;
 	virtual void NativeDestruct() override;
+	virtual int32 NativePaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements,
+		int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const override;
 
 private:
 	ACatPlayerController* CatPC() const;
@@ -30,6 +32,8 @@ private:
 	FText ToastText() const;
 	FText FightText(bool bOpponent) const;
 	TOptional<float> Composure(bool bOpponent) const;
+	/** The charged jump's predicted path, projected over the view; false when there is none. */
+	bool PaintJumpTrajectory(const FGeometry& Geometry, FSlateWindowElementList& Out, int32 Layer) const;
 	EVisibility FightVisibility() const;
 	EVisibility InGameVisibility() const;
 	FText TagText() const;

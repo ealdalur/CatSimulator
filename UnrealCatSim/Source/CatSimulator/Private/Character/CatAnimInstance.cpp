@@ -159,11 +159,13 @@ float UCatAnimInstance::PlayAction(ECatClip Clip, float BlendIn, float BlendOut,
 	Action.Target = 1.f;
 	Action.BlendSpeed = BlendIn > 0.f ? 1.f / BlendIn : 1000.f;
 	ActionBlendOut = FMath::Max(0.01f, BlendOut);
+	bHoldAction = false;
 	return Action.Seq->GetPlayLength() / Action.Rate;
 }
 
 void UCatAnimInstance::StopAction(float BlendOut)
 {
+	bHoldAction = false;
 	Action.Target = 0.f;
 	Action.BlendSpeed = BlendOut > 0.f ? 1.f / BlendOut : 1000.f;
 }
@@ -240,7 +242,7 @@ void UCatAnimInstance::NativeUpdateAnimation(float Dt)
 	{
 		AdvanceLayer(Action, Dt);
 		const float Len = Action.Seq->GetPlayLength();
-		if (Action.Target > 0.f && Action.Time >= Len - ActionBlendOut * Action.Rate)
+		if (Action.Target > 0.f && !bHoldAction && Action.Time >= Len - ActionBlendOut * Action.Rate)
 		{
 			Action.Target = 0.f;
 			Action.BlendSpeed = 1.f / ActionBlendOut;

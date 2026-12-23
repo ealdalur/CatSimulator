@@ -10,18 +10,13 @@
 #include "Camera/CameraComponent.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/SkeletalMeshComponent.h"
-#include "Components/StaticMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
-#include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/SpringArmComponent.h"
-#include "Materials/MaterialInstanceDynamic.h"
-#include "Materials/MaterialInterface.h"
 #include "PhysicalMaterials/PhysicalMaterial.h"
 #include "ReferenceSkeleton.h"
-#include "UObject/ConstructorHelpers.h"
 
 ACatCharacter::ACatCharacter(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
@@ -83,7 +78,7 @@ ACatCharacter::ACatCharacter(const FObjectInitializer& ObjectInitializer)
 	CameraArm->bEnableCameraLag = true;
 	CameraArm->CameraLagSpeed = 14.f;
 	CameraArm->CameraLagMaxDistance = 60.f;
-	CameraArm->ProbeSize = 9.f;
+	CameraArm->ProbeSize = StandProbeSize;
 	CameraArm->ProbeChannel = ECC_Camera;
 	CameraArm->bDoCollisionTest = true;
 	CameraArm->SocketOffset = FVector(0, 0, 24.f);
@@ -102,25 +97,6 @@ ACatCharacter::ACatCharacter(const FObjectInitializer& ObjectInitializer)
 	Voice = CreateDefaultSubobject<UCatSynthComponent>(TEXT("Voice"));
 	Voice->SetupAttachment(RootComponent);
 	Voice->SetRelativeLocation(FVector(12.f, 0, 8.f));
-
-	LandingRing = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("LandingRing"));
-	LandingRing->SetupAttachment(RootComponent);
-	LandingRing->SetUsingAbsoluteLocation(true);
-	LandingRing->SetUsingAbsoluteRotation(true);
-	LandingRing->SetUsingAbsoluteScale(true);
-	LandingRing->SetWorldScale3D(FVector(0.34f, 0.34f, 0.006f));
-	LandingRing->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-	LandingRing->SetCastShadow(false);
-	LandingRing->bVisibleInRayTracing = false;
-	LandingRing->bVisibleInReflectionCaptures = false;
-	LandingRing->bVisibleInRealTimeSkyCaptures = false;
-	LandingRing->SetHiddenInGame(false);
-	LandingRing->SetVisibility(false);
-	static ConstructorHelpers::FObjectFinder<UStaticMesh> Cyl(TEXT("/Engine/BasicShapes/Cylinder.Cylinder"));
-	if (Cyl.Succeeded())
-	{
-		LandingRing->SetStaticMesh(Cyl.Object);
-	}
 
 	AutoPossessAI = EAutoPossessAI::Disabled;
 }
@@ -145,17 +121,6 @@ void ACatCharacter::BeginPlay()
 	}
 	bProfileApplied = false;
 	InitializeFromProfile();
-
-	if (UMaterialInterface* RingMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/UI/M_LandingRing.M_LandingRing")))
-	{
-		LandingRing->SetMaterial(0, RingMat);
-	}
-	else if (UMaterialInterface* Basic = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial")))
-	{
-		UMaterialInstanceDynamic* MID = UMaterialInstanceDynamic::Create(Basic, this);
-		MID->SetVectorParameterValue(TEXT("Color"), FLinearColor(0.2f, 1.f, 0.45f));
-		LandingRing->SetMaterial(0, MID);
-	}
 	LastYaw = GetActorRotation().Yaw;
 	CurrentArm = ArmIndoor;
 	ApplyMovementSpeeds();
@@ -284,12 +249,7 @@ bool ACatCharacter::IsPlayerCat() const
 void ACatCharacter::PossessedBy(AController* NewController)
 {
 	Super::PossessedBy(NewController);
-	const bool bPlayer = NewController && NewController->IsPlayerController();
-	JumpComp->SetScanEnabled(bPlayer);
-	if (!bPlayer)
-	{
-		LandingRing->SetVisibility(false);
-	}
+	JumpComp->CancelCharge();
 	bSelectionStaged = false;
 	ApplyMovementSpeeds();
 }
@@ -354,13 +314,23 @@ void ACatCharacter::OnStartCrouch(float HalfHeightAdjust, float ScaledHalfHeight
 {
 	Super::OnStartCrouch(HalfHeightAdjust, ScaledHalfHeightAdjust);
 	Posture = ECatPosture::Crouch;
-	CameraArm->SocketOffset.Z = 15.f;
+	// The capsule just shrank and its centre (the camera arm's pivot) dropped by ScaledHalfHeightAdjust. Raise the arm
+	// by the same amount so the view does not drop with it (UpdateCamera lowers it only under beds and tables), and use
+	// a smaller probe: a 9 cm probe at the crouched centre, 5.5 cm up, starts inside the floor and collapses the arm.
+	CameraPivotZ += ScaledHalfHeightAdjust;
+	CameraArm->SetRelativeLocation(FVector(0.f, 0.f, CameraPivotZ));
+	CameraArm->ProbeSize = CrouchProbeSize;
+	CameraArm->SocketOffset.Z = 19.f; // a slight dip, so the crouch reads without the view moving much
 }
 
 void ACatCharacter::OnEndCrouch(float HalfHeightAdjust, float ScaledHalfHeightAdjust)
 {
 	Super::OnEndCrouch(HalfHeightAdjust, ScaledHalfHeightAdjust);
 	GetCapsuleComponent()->SetCapsuleRadius(StandRadius, true);
+	// the centre rose back up: take the compensation out at once so the pivot stays put in the world
+	CameraPivotZ = FMath::Max(0.f, CameraPivotZ - ScaledHalfHeightAdjust);
+	CameraArm->SetRelativeLocation(FVector(0.f, 0.f, CameraPivotZ));
+	CameraArm->ProbeSize = StandProbeSize;
 	CameraArm->SocketOffset.Z = 24.f;
 	if (Posture == ECatPosture::Crouch)
 	{
@@ -368,7 +338,7 @@ void ACatCharacter::OnEndCrouch(float HalfHeightAdjust, float ScaledHalfHeightAd
 	}
 }
 
-bool ACatCharacter::RequestJump()
+bool ACatCharacter::PressJump()
 {
 	if (bMovementLocked)
 	{
@@ -386,7 +356,17 @@ bool ACatCharacter::RequestJump()
 	{
 		ReturnToLocomotion(0.1f);
 	}
-	return JumpComp->RequestJump();
+	return JumpComp->BeginCharge();
+}
+
+bool ACatCharacter::ReleaseJump()
+{
+	if (bMovementLocked || (CombatComp && CombatComp->IsInFight()))
+	{
+		JumpComp->CancelCharge();
+		return false;
+	}
+	return JumpComp->ReleaseCharge();
 }
 
 bool ACatCharacter::RequestSwipe()
@@ -730,6 +710,25 @@ void ACatCharacter::UpdateCamera(float Dt)
 	const float Target = (bIndoors ? ArmIndoor : ArmOutdoor) + (bFight ? ArmFightExtra : 0.f);
 	CurrentArm = FMath::FInterpTo(CurrentArm, Target, Dt, 2.5f);
 	CameraArm->TargetArmLength = CurrentArm;
+	// Crouched: keep the pivot at standing height, but under a bed or table lower it so the probe fits below the
+	// underside (otherwise the arm starts inside the bed frame and collapses onto the cat).
+	float PivotTarget = 0.f;
+	if (bIsCrouched)
+	{
+		const float Full = GetCharacterMovement()->GetCrouchedHalfHeight() > 0.f
+			? GetDefaultHalfHeight() - GetCharacterMovement()->GetCrouchedHalfHeight() : 0.f;
+		PivotTarget = Full;
+		FHitResult Hit;
+		FCollisionQueryParams Q(SCENE_QUERY_STAT(CatCamPivot), false, this);
+		const FVector C = GetActorLocation();
+		if (GetWorld()->SweepSingleByChannel(Hit, C, C + FVector(0.f, 0.f, Full + CrouchProbeSize + 2.f), FQuat::Identity, ECC_Camera,
+			FCollisionShape::MakeSphere(CrouchProbeSize * 0.5f), Q))
+		{
+			PivotTarget = FMath::Clamp(Hit.Distance - CrouchProbeSize * 0.5f - 1.f, 0.f, Full);
+		}
+	}
+	CameraPivotZ = FMath::FInterpTo(CameraPivotZ, PivotTarget, Dt, 10.f);
+	CameraArm->SetRelativeLocation(FVector(0.f, 0.f, CameraPivotZ));
 	const bool bGallop = bSprinting && GetVelocity().Size2D() > 400.f;
 	const float FOV = BaseFOV + (bGallop ? SprintFOVBoost : 0.f);
 	FollowCamera->SetFieldOfView(FMath::FInterpTo(FollowCamera->FieldOfView, FOV, Dt, 4.f));

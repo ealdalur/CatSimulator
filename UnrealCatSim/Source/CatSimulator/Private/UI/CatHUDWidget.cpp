@@ -2,11 +2,14 @@
 #include "CatPlayerController.h"
 #include "CatCharacter.h"
 #include "CatCombatComponent.h"
+#include "CatJumpComponent.h"
 #include "CatEventSubsystem.h"
 #include "CatGraphicsSubsystem.h"
 #include "CatDemoSubsystem.h"
 #include "CatSelectionSubsystem.h"
+#include "Blueprint/WidgetLayoutLibrary.h"
 #include "Engine/World.h"
+#include "Rendering/DrawElements.h"
 #include "Styling/CoreStyle.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Layout/SBorder.h"
@@ -49,6 +52,151 @@ void UCatHUDWidget::PushToast(const FText& Message, float Duration)
 ACatPlayerController* UCatHUDWidget::CatPC() const
 {
 	return Cast<ACatPlayerController>(GetOwningPlayer());
+}
+
+int32 UCatHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect,
+	FSlateWindowElementList& OutDrawElements, int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const
+{
+	const int32 Layer = Super::NativePaint(Args, AllottedGeometry, MyCullingRect, OutDrawElements, LayerId, InWidgetStyle, bParentEnabled);
+	return PaintJumpTrajectory(AllottedGeometry, OutDrawElements, Layer + 1) ? Layer + 1 : Layer;
+}
+
+bool UCatHUDWidget::PaintJumpTrajectory(const FGeometry& Geometry, FSlateWindowElementList& Out, int32 Layer) const
+{
+	const ACatPlayerController* PC = CatPC();
+	const ACatCharacter* C = PC ? Cast<ACatCharacter>(PC->GetPawn()) : nullptr;
+	const UCatJumpComponent* J = C ? C->JumpComp.Get() : nullptr;
+	if (!J || !J->HasTrajectory() || J->GetTrajectory().Num() < 2)
+	{
+		return false;
+	}
+	const TArray<FVector>& Path = J->GetTrajectory();
+	// cool white for a tap, warming to amber at a full charge
+	const FLinearColor Tint = FMath::Lerp(FLinearColor(0.92f, 0.96f, 1.f), FLinearColor(1.f, 0.62f, 0.18f), J->GetCharge01());
+	const FPaintGeometry PG = Geometry.ToPaintGeometry();
+	TArray<FVector2f> Pts;
+	TArray<FLinearColor> Cols, Shadow;
+	auto Flush = [&]()
+	{
+		if (Pts.Num() >= 2)
+		{
+			FSlateDrawElement::MakeLines(Out, Layer, PG, Pts, Shadow, ESlateDrawEffect::None, FLinearColor::White, true, 5.f);
+			FSlateDrawElement::MakeLines(Out, Layer, PG, Pts, Cols, ESlateDrawEffect::None, FLinearColor::White, true, 2.5f);
+		}
+		Pts.Reset();
+		Cols.Reset();
+		Shadow.Reset();
+	};
+	// Seen from behind, the arc lies along the view and collapses into a vertical stroke. For display only, slide its
+	// start out to the side (the side the camera sits on) and blend back to the true path by the end, so the arc reads
+	// as a parabola and still ends exactly where the cat lands. The more the camera looks along the jump, the bigger the
+	// slide; a camera looking from the side already sees the real curve, so it gets none.
+	const FVector From = Path[0];
+	const FVector To = Path.Last();
+	const FVector Along = (To - From).GetSafeNormal2D();
+	FRotator ViewYaw(0.f, PC->GetControlRotation().Yaw, 0.f);
+	if (PC->PlayerCameraManager)
+	{
+		ViewYaw.Yaw = PC->PlayerCameraManager->GetCameraRotation().Yaw;
+	}
+	const FVector ViewFwd = ViewYaw.Vector();
+	const FVector ViewRight = FRotationMatrix(ViewYaw).GetUnitAxis(EAxis::Y);
+	FVector Side = Along.IsNearlyZero() ? ViewRight : FVector::CrossProduct(FVector::UpVector, Along);
+	if (FVector::DotProduct(Side, ViewRight) < 0.f)
+	{
+		Side = -Side;
+	}
+	const float Align = Along.IsNearlyZero() ? 1.f : FMath::Abs(FVector::DotProduct(Along, ViewFwd));
+	const float Slide = FMath::Clamp(0.15f * FVector::Dist2D(From, To), 6.f, 20.f) * FMath::SmoothStep(0.5f, 0.95f, Align);
+	const float LastIdx = (float)FMath::Max(1, Path.Num() - 1);
+
+	// Clip the path against a plane a little in front of the camera. Looking up steeply, the floor pushes the camera in
+	// low and close behind the cat, so the start of the path is at or behind the camera: a point behind it has no screen
+	// position and one a hair in front of it projects far off screen, which broke or wildly stretched the line until the
+	// camera moved. Cutting each segment at the plane keeps the visible part exact.
+	FVector CamLoc = C->GetActorLocation();
+	FVector CamFwd = ViewFwd;
+	if (PC->PlayerCameraManager)
+	{
+		CamLoc = PC->PlayerCameraManager->GetCameraLocation();
+		CamFwd = PC->PlayerCameraManager->GetCameraRotation().Vector();
+	}
+	constexpr float NearCm = 12.f;
+	auto Depth = [&](const FVector& P) { return (float)FVector::DotProduct(P - CamLoc, CamFwd) - NearCm; };
+	auto AddPoint = [&](const FVector& P, float AtLen)
+	{
+		FVector2D S;
+		if (!UWidgetLayoutLibrary::ProjectWorldLocationToWidgetPosition(PC, P, S, true))
+		{
+			Flush();
+			return;
+		}
+		// fade in over the first 12 cm so the line's start does not jump out abruptly
+		const float A = FMath::Clamp(AtLen / 12.f, 0.f, 1.f);
+		Pts.Add(FVector2f((float)S.X, (float)S.Y));
+		Cols.Add(FLinearColor(Tint.R, Tint.G, Tint.B, A));
+		Shadow.Add(FLinearColor(0.f, 0.f, 0.f, 0.45f * A));
+	};
+	float Len = 0.f, PrevLen = 0.f, PrevD = 0.f;
+	FVector PrevP = FVector::ZeroVector;
+	for (int32 I = 0; I < Path.Num(); ++I)
+	{
+		Len += I > 0 ? FVector::Dist(Path[I - 1], Path[I]) : 0.f;
+		// points are evenly spaced in time, so I / LastIdx is the fraction of the flight
+		const FVector P = Path[I] + Side * (Slide * (1.f - (float)I / LastIdx));
+		const float D = Depth(P);
+		if (I == 0)
+		{
+			if (D >= 0.f)
+			{
+				AddPoint(P, Len);
+			}
+		}
+		else if (PrevD >= 0.f && D >= 0.f)
+		{
+			AddPoint(P, Len);
+		}
+		else if (PrevD >= 0.f || D >= 0.f)
+		{
+			// the segment crosses the plane: add the crossing (and the point itself if it is the visible end)
+			const float T = PrevD / (PrevD - D);
+			AddPoint(FMath::Lerp(PrevP, P, T), FMath::Lerp(PrevLen, Len, T));
+			if (D >= 0.f)
+			{
+				AddPoint(P, Len);
+			}
+			else
+			{
+				Flush();
+			}
+		}
+		PrevP = P;
+		PrevD = D;
+		PrevLen = Len;
+	}
+	Flush();
+
+	// where the path ends: a small cross lying on the surface - green where the cat lands, red where it hits a wall
+	if (J->GetTrajectoryEnd() != ECatJumpPathEnd::None && Depth(Path.Last()) > 8.f)
+	{
+		const FVector N = J->GetTrajectoryEndNormal().GetSafeNormal();
+		const FVector T1 = FVector::CrossProduct(N, FMath::Abs(N.X) < 0.9f ? FVector::ForwardVector : FVector::RightVector).GetSafeNormal();
+		const FVector T2 = FVector::CrossProduct(N, T1);
+		const FVector P0 = Path.Last() + N * 0.5f;
+		const FLinearColor Mark = J->GetTrajectoryEnd() == ECatJumpPathEnd::Landing ? FLinearColor(0.35f, 1.f, 0.5f) : FLinearColor(1.f, 0.35f, 0.25f);
+		for (const FVector& Arm : { T1, T2 })
+		{
+			FVector2D A, B;
+			if (UWidgetLayoutLibrary::ProjectWorldLocationToWidgetPosition(PC, P0 - Arm * 7.f, A, true)
+				&& UWidgetLayoutLibrary::ProjectWorldLocationToWidgetPosition(PC, P0 + Arm * 7.f, B, true))
+			{
+				TArray<FVector2f> Seg = { FVector2f((float)A.X, (float)A.Y), FVector2f((float)B.X, (float)B.Y) };
+				FSlateDrawElement::MakeLines(Out, Layer, PG, Seg, ESlateDrawEffect::None, FLinearColor(0.f, 0.f, 0.f, 0.45f), true, 5.f);
+				FSlateDrawElement::MakeLines(Out, Layer, PG, Seg, ESlateDrawEffect::None, Mark, true, 2.5f);
+			}
+		}
+	}
+	return true;
 }
 
 FText UCatHUDWidget::ModeText() const
@@ -135,7 +283,7 @@ TSharedRef<SWidget> UCatHUDWidget::RebuildWidget()
 	auto Bold = FCoreStyle::GetDefaultFontStyle("Bold", 13);
 	const FText Legend = LOCTEXT("Legend",
 		"WASD  move (camera-relative)      Shift  gallop\n"
-		"Mouse / arrows  look      Space  jump / perch / mantle\n"
+		"Mouse / arrows  look      Space  hold to charge a jump, release to leap (look up = higher; crouched = pounce)\n"
 		"C  crouch-stalk      LMB  paw swipe (doors, eggs, cats, props)\n"
 		"E  sniff > head-bonk > cuddle  (at speed: tag)\n"
 		"V  dance party      P  photo mode (path tracer, 256 spp)\n"
