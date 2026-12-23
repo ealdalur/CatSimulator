@@ -128,6 +128,8 @@ if "%DO_WORLD%"=="1" (
     )
     findstr /c:"[CatBuild] DONE" "%LOGDIR%\ue_build_world.log" > nul
     if errorlevel 1 (
+        rem the builder's own errors, e.g. meshes an import did not produce, so the cause shows in this window
+        findstr /l /c:"[CatBuild] ERROR" /c:"[CatBuild] FAILED" "%LOGDIR%\ue_build_world.log"
         echo [build] ERROR: world builder did not finish, see tools\logs\ue_build_world.log
         exit /b 1
     )

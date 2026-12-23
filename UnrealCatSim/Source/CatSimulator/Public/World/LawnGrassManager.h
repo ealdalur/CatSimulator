@@ -46,6 +46,7 @@ private:
 	bool IsLawnHit(const FHitResult& Hit) const;
 	float WindTime = 0.f;
 	bool bReducedDetail = false;
-	int32 FullCullStart = 0;
-	int32 FullCullEnd = 0;
+	// the authored cull distances of HeroGrass [0] and NeighborGrass [1], restored when the level goes up again
+	int32 FullCullStart[2] = { 0, 0 };
+	int32 FullCullEnd[2] = { 0, 0 };
 };

@@ -166,22 +166,24 @@ void ALawnGrassManager::SetReducedDetail(bool bReduced)
 		return;
 	}
 	bReducedDetail = bReduced;
-	for (UHierarchicalInstancedStaticMeshComponent* H : { HeroGrass.Get(), NeighborGrass.Get() })
+	UHierarchicalInstancedStaticMeshComponent* const Lawns[2] = { HeroGrass.Get(), NeighborGrass.Get() };
+	for (int32 I = 0; I < 2; ++I)
 	{
+		UHierarchicalInstancedStaticMeshComponent* H = Lawns[I];
 		if (!H)
 		{
 			continue;
 		}
 		if (bReduced)
 		{
-			// the authored values (saved with the map) come back when the level goes up again
-			FullCullStart = H->InstanceStartCullDistance;
-			FullCullEnd = H->InstanceEndCullDistance;
-			H->SetCullDistances(FullCullStart / 2, FullCullEnd / 2);
+			// each lawn's authored values (saved with the map) come back when the level goes up again
+			FullCullStart[I] = H->InstanceStartCullDistance;
+			FullCullEnd[I] = H->InstanceEndCullDistance;
+			H->SetCullDistances(FullCullStart[I] / 2, FullCullEnd[I] / 2);
 		}
 		else
 		{
-			H->SetCullDistances(FullCullStart, FullCullEnd);
+			H->SetCullDistances(FullCullStart[I], FullCullEnd[I]);
 		}
 		H->SetCastShadow(!bReduced);
 		H->SetVisibleInRayTracing(!bReduced);

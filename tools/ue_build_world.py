@@ -56,7 +56,7 @@ FROST_DAYLIGHT_GLOW = 0.65
 LUMEN_DIFFUSE_COLOR_BOOST = 1.5
 AE_HEADROOM_EV = 2.0  # gameplay auto-exposure may brighten dark rooms this far beyond the darkest Blender camera
 AE_SPEED_SCALE = 2.0  # gameplay auto-exposure adaptation speed (x the original 2.8 up / 2.2 down EV/s)
-REPORT = {"steps": sorted(STEPS), "warnings": [], "alignment": {}, "counts": {}}
+REPORT = {"steps": sorted(STEPS), "warnings": [], "errors": [], "alignment": {}, "counts": {}}
 
 EAL = unreal.EditorAssetLibrary
 LIB = unreal.CatEditorLibrary
@@ -70,6 +70,28 @@ def log(*a):
 def warn(msg):
     REPORT["warnings"].append(msg)
     log("WARN", msg)
+
+
+def error(msg):
+    """A problem that leaves the world broken: recorded, and the build stops before the map is saved
+    (build_project.bat prints these lines)."""
+    REPORT["errors"].append(msg)
+    log("ERROR", msg)
+
+
+def check_meshes(what, expected, found, folders):
+    """Every mesh a manifest names must be in the imported content. Reports the missing names next to what the
+    import produced instead, so a naming difference or an empty import is visible from the console alone."""
+    missing = [n for n in expected if n not in found]
+    if not missing:
+        return
+    extra = sorted(n for n in found if n not in set(expected))
+    error("%d of %d %s meshes not imported, e.g. %s" % (len(missing), len(expected), what, ", ".join(missing[:5])))
+    for f in folders:
+        names = sorted(strip_prefix(p.split(".")[-1]) for p in static_mesh_paths(f))
+        error("  %s holds %d static meshes%s" % (f, len(names), (", e.g. " + ", ".join(names[:5])) if names else ""))
+    if extra:
+        error("  imported meshes the manifest does not name: %d, e.g. %s" % (len(extra), ", ".join(extra[:8])))
 
 
 def load_manifest(name):
@@ -191,8 +213,28 @@ def interchange_import(src, dest, kind, skeleton=None):
     except Exception as e:  # noqa: BLE001
         warn("wait_until_all_tasks_done: %s" % e)
     assets = EAL.list_assets(dest, recursive=True, include_folder=False)
-    log("imported", os.path.relpath(src, REPO), "->", dest, "ok=%s" % ok, "%d assets" % len(assets), "%.1fs" % (time.time() - t0))
+    meshes = len(static_mesh_paths(dest)) if kind == "static" else 0
+    log("imported", os.path.relpath(src, REPO), "->", dest, "ok=%s" % ok, "%d assets" % len(assets),
+        "(%d static meshes)" % meshes if kind == "static" else "", "%.1fs" % (time.time() - t0))
+    if kind == "static" and meshes == 0:
+        error("importing %s produced no static meshes (ok=%s, %d other assets)" % (os.path.relpath(src, REPO), ok, len(assets)))
     return assets
+
+
+def static_mesh_paths(folder):
+    """Static mesh assets under a folder, from the asset registry (nothing is loaded)."""
+    out = []
+    if not EAL.does_directory_exist(folder):
+        return out
+    for path in EAL.list_assets(folder, recursive=True, include_folder=False):
+        ad = EAL.find_asset_data(path)
+        try:
+            cls = str(ad.asset_class_path.get_editor_property("asset_name"))
+        except Exception:  # noqa: BLE001
+            cls = str(getattr(ad, "asset_class", ""))
+        if cls == "StaticMesh":
+            out.append(path)
+    return out
 
 
 def assets_in(folder, cls=None):
@@ -814,11 +856,11 @@ def build_world(M):
     hero = {}
     for folder in HERO_FOLDERS.values():
         hero.update(mesh_map(folder))
+    check_meshes("house", [e["mesh"] for e in layout["hero_static"]], hero, HERO_FOLDERS.values())
     worst = 0.0
     for e in layout["hero_static"]:
         sm = hero.get(e["mesh"])
         if sm is None:
-            warn("hero mesh %s not imported" % e["mesh"])
             continue
         worst = max(worst, check_bounds(sm, e["bbox_min_ue"], e["bbox_max_ue"], "hero_bbox_err"))
         remap_mesh_materials(sm, M)
@@ -838,11 +880,11 @@ def build_world(M):
     pm = {}
     for zone in PROP_ZONES:
         pm.update(mesh_map("/Game/World/Props/%s" % zone))
+    check_meshes("prop", [p["mesh"] for p in props], pm, ["/Game/World/Props/%s" % z for z in PROP_ZONES])
     perr = 0.0
     for p in props:
         sm = pm.get(p["mesh"])
         if sm is None:
-            warn("prop mesh %s missing" % p["mesh"])
             continue
         b = sm.get_bounding_box()
         c = [(b.min.x + b.max.x) * 0.5, (b.min.y + b.max.y) * 0.5, (b.min.z + b.max.z) * 0.5]
@@ -861,11 +903,12 @@ def build_world(M):
     chunks = {}
     for i in range(nb_chunk_files()):
         chunks.update(mesh_map("/Game/World/NeighborhoodInstances/Chunks/%02d" % i))
+    check_meshes("neighbourhood", [c["mesh"] for c in inst["nb_chunks"]], chunks,
+                 ["/Game/World/NeighborhoodInstances/Chunks/%02d" % i for i in range(nb_chunk_files())])
     cerr = 0.0
     for c in inst["nb_chunks"]:
         sm = chunks.get(c["mesh"])
         if sm is None:
-            warn("chunk %s missing" % c["mesh"])
             continue
         cerr = max(cerr, check_bounds(sm, c["bbox_min_ue"], c["bbox_max_ue"], "chunk_bbox_err"))
         remap_mesh_materials(sm, M)
@@ -1343,6 +1386,13 @@ def main():
     if "world" in STEPS:
         build_world(M)
         write_material_reports()
+        if REPORT["errors"]:
+            # a map without the house would load as sky, cats and glass; stop before it is saved
+            REPORT["seconds"] = round(time.time() - t0, 1)
+            with open(os.path.join(LOG_DIR, "ue_build_report.json"), "w", encoding="utf-8") as f:
+                json.dump(REPORT, f, indent=1)
+            log("FAILED with %d errors (the map was not saved) -> tools/logs/ue_build_report.json" % len(REPORT["errors"]))
+            return
     if "collision" in STEPS:
         build_collision()
     if "level" in STEPS:
