@@ -33,6 +33,8 @@ public:
 	/** Rebuild all instances from the manifest (editor: called by tools/ue_build_world.py). */
 	UFUNCTION(CallInEditor, BlueprintCallable, Category = "Grass") void Regenerate();
 	UFUNCTION(BlueprintPure, Category = "Grass") int32 GetNumInstances() const;
+	/** Low graphics level: half the draw distance, no shadows, not in the ray-tracing scene. */
+	void SetReducedDetail(bool bReduced);
 
 	virtual void Tick(float DeltaSeconds) override;
 	virtual bool ShouldTickIfViewportsOnly() const override { return false; }
@@ -43,4 +45,7 @@ protected:
 private:
 	bool IsLawnHit(const FHitResult& Hit) const;
 	float WindTime = 0.f;
+	bool bReducedDetail = false;
+	int32 FullCullStart = 0;
+	int32 FullCullEnd = 0;
 };

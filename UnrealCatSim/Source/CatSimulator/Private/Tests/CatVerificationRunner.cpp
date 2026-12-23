@@ -14,6 +14,8 @@
 #include "InteractableDoor.h"
 #include "SwattableProp.h"
 #include "EasterEggTrigger.h"
+#include "LawnGrassManager.h"
+#include "Components/HierarchicalInstancedStaticMeshComponent.h"
 #include "RoborockVacuum.h"
 #include "Serialization/JsonReader.h"
 #include "Camera/CameraActor.h"
@@ -944,6 +946,93 @@ void ACatVerificationRunner::BuildSteps()
 		Record(1, TEXT("lumen_hwrt"), CVarInt(TEXT("r.Lumen.HardwareRayTracing")) == 1,
 			FString::Printf(TEXT("r.Lumen.HardwareRayTracing=%d LightingMode=%d"), CVarInt(TEXT("r.Lumen.HardwareRayTracing")), CVarInt(TEXT("r.Lumen.HardwareRayTracing.LightingMode"))));
 	}, [](float) { return true; });
+
+	// ---- Graphics levels and the frame-rate counter --------------------------------------------
+	// Medium, then Low, then back to High: each level's key settings and the Low grass; High must come back exactly.
+	// Then the HUD counter against the engine's frame counter over 2 s.
+	{
+		struct FQualityCheck { int32 Phase = 0; uint64 Frames0 = 0; double T0 = 0.0; FString HighSP, HighMip, HighFps; };
+		TSharedRef<FQualityCheck> QC = MakeShared<FQualityCheck>();
+		AddStep(TEXT("gate1_quality_levels"), 30.f, [this, QC]()
+		{
+			QC->Phase = 0;
+			QC->HighSP = CVarStr(TEXT("r.ScreenPercentage"));
+			QC->HighMip = CVarStr(TEXT("r.Streaming.MipBias"));
+			QC->HighFps = CVarStr(TEXT("t.MaxFPS"));
+		}, [this, QC](float T)
+		{
+			UCatGraphicsSubsystem* G = UCatGraphicsSubsystem::Get(this);
+			if (!G)
+			{
+				Record(1, TEXT("quality_levels"), false, TEXT("no graphics subsystem"));
+				return true;
+			}
+			auto Grass = [this](bool& bShadow, bool& bRT)
+			{
+				bShadow = bRT = false;
+				for (TActorIterator<ALawnGrassManager> It(GetWorld()); It; ++It)
+				{
+					bShadow |= It->HeroGrass->CastShadow;
+					bRT |= It->HeroGrass->bVisibleInRayTracing;
+				}
+			};
+			bool bShadow = false, bRT = false;
+			if (QC->Phase == 0)
+			{
+				Record(1, TEXT("quality_starts_high"), G->GetQuality() == ECatQuality::High && CVarInt(TEXT("r.Lumen.HardwareRayTracing.LightingMode")) == 1,
+					FString::Printf(TEXT("%s; %s"), *G->GetQualitySettingLabel(), *G->GetHardwareSummary()));
+				G->SetQualitySetting(false, ECatQuality::Medium);
+				QC->Phase = 1;
+			}
+			else if (QC->Phase == 1 && T > 2.f)
+			{
+				const bool bOk = CVarInt(TEXT("r.Lumen.HardwareRayTracing.LightingMode")) == 1 && CVarInt(TEXT("r.RayTracedTranslucency.Allowed")) == 0
+					&& CVarInt(TEXT("r.Lumen.Reflections.MaxBounces")) == 1 && CVarInt(TEXT("r.ScreenPercentage")) == 66;
+				Record(1, TEXT("quality_medium"), bOk, FString::Printf(TEXT("LightingMode=%d RTTranslucency=%d ReflBounces=%d ScreenPercentage=%d"),
+					CVarInt(TEXT("r.Lumen.HardwareRayTracing.LightingMode")), CVarInt(TEXT("r.RayTracedTranslucency.Allowed")),
+					CVarInt(TEXT("r.Lumen.Reflections.MaxBounces")), CVarInt(TEXT("r.ScreenPercentage"))));
+				G->SetQualitySetting(false, ECatQuality::Low);
+				QC->Phase = 2;
+			}
+			else if (QC->Phase == 2 && T > 4.f)
+			{
+				Grass(bShadow, bRT);
+				const bool bOk = CVarInt(TEXT("r.Lumen.HardwareRayTracing.LightingMode")) == 0 && CVarInt(TEXT("r.ScreenPercentage")) == 50
+					&& CVarInt(TEXT("t.MaxFPS")) == 30 && CVarInt(TEXT("r.Streaming.MipBias")) == 1 && !bShadow && !bRT;
+				Record(1, TEXT("quality_low"), bOk, FString::Printf(TEXT("LightingMode=%d ScreenPercentage=%d MaxFPS=%d MipBias=%d grass shadow=%d grass RT=%d"),
+					CVarInt(TEXT("r.Lumen.HardwareRayTracing.LightingMode")), CVarInt(TEXT("r.ScreenPercentage")), CVarInt(TEXT("t.MaxFPS")),
+					CVarInt(TEXT("r.Streaming.MipBias")), bShadow, bRT));
+				G->SetQualitySetting(false, ECatQuality::High);
+				QC->Phase = 3;
+			}
+			else if (QC->Phase == 3 && T > 6.f)
+			{
+				Grass(bShadow, bRT);
+				const bool bOk = CVarInt(TEXT("r.Lumen.HardwareRayTracing.LightingMode")) == 1 && CVarInt(TEXT("r.RayTracedTranslucency.Allowed")) == 1
+					&& CVarInt(TEXT("r.Lumen.Reflections.MaxBounces")) == 2 && CVarStr(TEXT("r.ScreenPercentage")) == QC->HighSP
+					&& CVarStr(TEXT("r.Streaming.MipBias")) == QC->HighMip && CVarStr(TEXT("t.MaxFPS")) == QC->HighFps && bShadow && bRT;
+				Record(1, TEXT("quality_high_restored"), bOk, FString::Printf(TEXT("LightingMode=%d RTTranslucency=%d ScreenPercentage=%s MaxFPS=%s MipBias=%s grass shadow=%d grass RT=%d"),
+					CVarInt(TEXT("r.Lumen.HardwareRayTracing.LightingMode")), CVarInt(TEXT("r.RayTracedTranslucency.Allowed")), *CVarStr(TEXT("r.ScreenPercentage")),
+					*CVarStr(TEXT("t.MaxFPS")), *CVarStr(TEXT("r.Streaming.MipBias")), bShadow, bRT));
+				QC->Phase = 4;
+			}
+			else if (QC->Phase == 4 && T > 9.f)
+			{
+				QC->Frames0 = GFrameCounter;
+				QC->T0 = FPlatformTime::Seconds();
+				QC->Phase = 5;
+			}
+			else if (QC->Phase == 5 && FPlatformTime::Seconds() - QC->T0 >= 2.0)
+			{
+				const double Real = (double)(GFrameCounter - QC->Frames0) / (FPlatformTime::Seconds() - QC->T0);
+				const bool bOk = FMath::Abs(G->GetFps() - Real) <= 0.15 * Real && G->GetWorstFrameMs() > 0.f;
+				Record(1, TEXT("fps_counter"), bOk, FString::Printf(TEXT("HUD %.1f fps (worst frame %.1f ms), engine frame counter %.1f fps over 2 s"),
+					G->GetFps(), G->GetWorstFrameMs(), Real));
+				return true;
+			}
+			return false;
+		});
+	}
 
 	// ---- Gate 3: perches ----------------------------------------------------------------------
 	AddStep(TEXT("gate3_perches"), 420.f, [this]()

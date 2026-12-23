@@ -58,7 +58,8 @@ FText UCatHUDWidget::ModeText() const
 	{
 		return FText::GetEmpty();
 	}
-	return FText::FromString(FString::Printf(TEXT("%s   %.0f fps"), *G->GetModeLabel(), G->GetSmoothedFps()));
+	// frames of the last second and its longest frame (stutter shows there even when the frame count looks fine)
+	return FText::FromString(FString::Printf(TEXT("%s   %.0f fps   worst frame %.0f ms"), *G->GetModeLabel(), G->GetFps(), G->GetWorstFrameMs()));
 }
 
 FText UCatHUDWidget::ToastText() const
@@ -141,7 +142,7 @@ TSharedRef<SWidget> UCatHUDWidget::RebuildWidget()
 		"F1  hide legend      Esc  menu\n"
 		"Fights: LMB combo, Shift+LMB or C+Space pounce, A/D/S+Space dodge");
 
-	auto MenuButton = [Self](const FText& Label, TFunction<void(ACatPlayerController*)> Action)
+	auto MenuButton = [Self](const TAttribute<FText>& Label, TFunction<void(ACatPlayerController*)> Action)
 	{
 		return SNew(SBox).WidthOverride(320.f).Padding(FMargin(0, 5))
 			[
@@ -285,6 +286,15 @@ TSharedRef<SWidget> UCatHUDWidget::RebuildWidget()
 				]
 				+ SVerticalBox::Slot().AutoHeight()[MenuButton(LOCTEXT("Resume", "Resume"), [](ACatPlayerController* PC) { PC->TogglePauseMenu(); })]
 				+ SVerticalBox::Slot().AutoHeight()[MenuButton(LOCTEXT("Switch", "Switch Cat"), [](ACatPlayerController* PC) { PC->SwitchCat(); })]
+				// Auto -> High -> Medium -> Low -> Auto; applies at once (the lighting re-settles over a few seconds)
+				+ SVerticalBox::Slot().AutoHeight()[MenuButton(TAttribute<FText>::CreateLambda([Self]()
+					{
+						const UCatGraphicsSubsystem* G = Self.IsValid() ? UCatGraphicsSubsystem::Get(Self.Get()) : nullptr;
+						return G ? FText::FromString(G->GetQualitySettingLabel()) : FText::GetEmpty();
+					}), [](ACatPlayerController* PC)
+					{
+						if (UCatGraphicsSubsystem* G = UCatGraphicsSubsystem::Get(PC)) G->CycleQualitySetting();
+					})]
 				+ SVerticalBox::Slot().AutoHeight()[MenuButton(LOCTEXT("Quit", "Quit"), [](ACatPlayerController* PC) { PC->ConsoleCommand(TEXT("quit")); })]
 				+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0, 14, 0, 0)
 				[

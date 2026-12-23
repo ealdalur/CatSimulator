@@ -249,6 +249,13 @@ void UCatLoadingSubsystem::Enter(EStep Next)
 			G->ApplyMode(ECatRenderMode::LumenHWRT);
 		}
 	}
+	if (Next == EStep::Settle && G && G->BeginCalibration())
+	{
+		// Auto graphics level on hardware that does not qualify for High outright: frames are timed during the first
+		// seconds of the settle. Timing does not disturb the lighting; a level change does (Lumen and TSR rebuild their
+		// history under the new settings), so the settle restarts after one.
+		UE_LOG(LogCatSim, Log, TEXT("Loading screen: measuring the graphics level"));
+	}
 	static const TCHAR* Names[] = { TEXT("house"), TEXT("ray tracing"), TEXT("lumen"), TEXT("streaming"), TEXT("settle"), TEXT("fade"), TEXT("done") };
 	UE_LOG(LogCatSim, Log, TEXT("Loading screen: step %s"), Names[(int32)Next]);
 }
@@ -367,14 +374,32 @@ void UCatLoadingSubsystem::Tick(float DeltaTime)
 	}
 	case EStep::Settle:
 	{
+		UCatGraphicsSubsystem* G = GetGameInstance() ? GetGameInstance()->GetSubsystem<UCatGraphicsSubsystem>() : nullptr;
+		bool bMeasuring = false;
+		if (G && G->IsCalibrating())
+		{
+			// unclamped frame time: the stalls are what the measurement is after
+			const ECatCalibration R = G->UpdateCalibration((float)FApp::GetDeltaTime(), bClear);
+			if (R == ECatCalibration::Changed)
+			{
+				LumenTime = 0.f;  // new settings: the lighting settles again
+				StepTime = 0.f;
+			}
+			else if (G->IsCalibrating() && StepTime > CatLoading::SettleTimeoutSeconds)
+			{
+				G->AbortCalibration();  // frames never got representative (endless compiles / streaming): keep this level
+			}
+			bMeasuring = G->IsCalibrating();
+		}
 		StepFrac = FMath::Min(1.f, LumenTime / CatLoading::LumenSettleSeconds);
 		if (!bQueued)
 		{
-			DetailText = FText::FromString(FString::Printf(TEXT("Lumen global illumination converging (%.0f / %.0f s)"),
-				FMath::Min(LumenTime, CatLoading::LumenSettleSeconds), CatLoading::LumenSettleSeconds));
+			DetailText = FText::FromString(bMeasuring ? G->GetCalibrationText()
+				: FString::Printf(TEXT("Lumen global illumination converging (%.0f / %.0f s)"),
+					FMath::Min(LumenTime, CatLoading::LumenSettleSeconds), CatLoading::LumenSettleSeconds));
 			DetailFrac = StepFrac;
 		}
-		if (bClear && (LumenTime >= CatLoading::LumenSettleSeconds || StepTime > CatLoading::SettleTimeoutSeconds))
+		if (!bMeasuring && bClear && (LumenTime >= CatLoading::LumenSettleSeconds || StepTime > CatLoading::SettleTimeoutSeconds))
 		{
 			Enter(EStep::Fade);
 		}

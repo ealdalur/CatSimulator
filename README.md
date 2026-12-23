@@ -124,6 +124,29 @@ UE 5.9's real-time path tracer traces 1 sample per pixel per frame, and the deno
 painterly image with ghost trails behind moving cats. The engine's development-build debug keys (F1 wireframe, F5
 shader complexity, …) are cleared in `DefaultInput.ini`.
 
+**Graphics levels.** High is the look described above, matched to the Cycles renders. Medium and Low trade fidelity
+for frame rate on weaker GPUs:
+
+| Level | Changes from High |
+|---|---|
+| High | None: Lumen hit lighting, ray-traced translucency, 2 reflection bounces, TSR 75% |
+| Medium | Raster glass (no ray-traced translucency), 1 reflection bounce, TSR 66%. Keeps the hit lighting. |
+| Low | Medium, plus: Lumen lights ray hits from its surface cache (darker, less exact bounce light), the engine's default radiosity, fewer screen probes, half-resolution reflections, softer shadows, TSR 50%, textures one mip smaller, half the grass draw distance with no grass shadows or grass in ray tracing, 30 fps cap |
+
+Auto (the default) chooses a level at every launch; nothing is saved between launches:
+
+- A discrete GPU with hardware ray tracing and at least 7.5 GB of its own memory always gets High, without measuring.
+- Any other GPU starts at Medium. The loading screen times frames during the first seconds of "Settling the
+  lighting", once nothing is compiling or streaming: 2 s of warm-up, then 3 s of frames. Medium passes at 25 fps or
+  more with a 95th-percentile frame of 50 ms or less; otherwise the game drops to Low. At 40 fps or more (95th
+  percentile 33 ms or less), High is tried too and kept at 30 fps or more (45 ms or less).
+- Timing frames does not disturb the lighting. Changing level does, so the settle restarts after a change (about 5 s
+  extra per measured level).
+
+The pause menu's Graphics button cycles Auto → High → Medium → Low → Auto for the session. The HUD shows the level,
+the frames counted over the last second and the longest frame of that second, so stutter shows even when the
+frame count looks fine.
+
 **Loading screen.** Nothing is shown in the game until it's ready to play. A loading screen with a step label, a
 progress bar and a detail line covers five steps:
 
@@ -212,6 +235,8 @@ Runner options:
 |---|---|
 | `-CatCaptureSPP=<n>` | Path-tracer samples per capture. The default is 128. |
 | `-CatVerifySteps=gate4_doors,capture_PT` | Runs only the steps whose names start with these prefixes. The selection steps, the snapshot/diagnostic steps and the final restore always run. |
+| `-CatQuality=Low\|Medium\|High\|Auto` | Graphics level for the run. Verification runs default to High. Also works for normal play. |
+| `-CatQualityCalibrate` | Measure the GPU at launch even if it qualifies for High (to test the calibration). |
 
 How the captures work:
 - **Frame read.** Captures go through `FScreenshotRequest` and `UGameViewportClient::OnScreenshotCaptured`.

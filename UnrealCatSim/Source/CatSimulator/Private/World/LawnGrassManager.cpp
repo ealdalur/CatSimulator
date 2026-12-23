@@ -2,6 +2,7 @@
 #include "CatWorldData.h"
 #include "CatEventSubsystem.h"
 #include "CatCharacter.h"
+#include "CatGraphicsSubsystem.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/HierarchicalInstancedStaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
@@ -150,6 +151,40 @@ void ALawnGrassManager::BeginPlay()
 	if (GetNumInstances() == 0)
 	{
 		Regenerate();
+	}
+	// the graphics level may already be Low when the map starts
+	if (const UCatGraphicsSubsystem* G = UCatGraphicsSubsystem::Get(this))
+	{
+		SetReducedDetail(G->GetQuality() == ECatQuality::Low && G->GetMode() == ECatRenderMode::LumenHWRT);
+	}
+}
+
+void ALawnGrassManager::SetReducedDetail(bool bReduced)
+{
+	if (bReduced == bReducedDetail)
+	{
+		return;
+	}
+	bReducedDetail = bReduced;
+	for (UHierarchicalInstancedStaticMeshComponent* H : { HeroGrass.Get(), NeighborGrass.Get() })
+	{
+		if (!H)
+		{
+			continue;
+		}
+		if (bReduced)
+		{
+			// the authored values (saved with the map) come back when the level goes up again
+			FullCullStart = H->InstanceStartCullDistance;
+			FullCullEnd = H->InstanceEndCullDistance;
+			H->SetCullDistances(FullCullStart / 2, FullCullEnd / 2);
+		}
+		else
+		{
+			H->SetCullDistances(FullCullStart, FullCullEnd);
+		}
+		H->SetCastShadow(!bReduced);
+		H->SetVisibleInRayTracing(!bReduced);
 	}
 }
 
