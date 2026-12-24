@@ -46,7 +46,7 @@ run_game.bat                 :: /Game/Maps/MainHouse7931 -game -dx12
 | `/verify` | Run the Phase 6 in-map verification (see below). |
 | `/gfxaudit` | Run the graphics audit: Cycles references (if missing), game captures in both modes, comparison report (see below). |
 | `/rerender` | With `/gfxaudit`: re-render the Cycles references even if they exist. |
-| `/lowmem` | Low-memory world build: 2 shader compilers and Unreal's parallel mesh builds capped at 3 GB. Slower, but it does not run a 16 GB machine (or an integrated GPU that shares that RAM) out of memory. On automatically with 16 GB of RAM or less. |
+| `/lowmem` | Low-memory world build: 2 shader compilers, Unreal's parallel mesh builds capped at 3 GB, and world builder passes (see "Passes") of 40 percent of the RAM. Slower, but it does not run a 16 GB machine (or an integrated GPU that shares that RAM) out of memory. On automatically with 16 GB of RAM or less. |
 | `/nolowmem` | Full-speed world build even with 16 GB of RAM or less. |
 
 Logs go to `tools/logs/`.
@@ -101,6 +101,13 @@ Set `CATSIM_STEPS` to run a subset; the default runs all five.
 | `level` | <ul><li>actors, ISM groups, doors, props, easter eggs, Roborock</li><li>the selection stage and the 3 cats</li><li>nav links and HISM grass</li><li>sun, SkyLight, sky dome, post-process volume, reverb volumes, nav bounds</li><li>25 CineCameras with fixed exposure</li></ul> Then saves the map. |
 
 The builder is idempotent. An asset folder that already has content is skipped unless `/reimport` is used.
+
+**Passes.** Building a mesh (Nanite data, distance field, Lumen cards) leaves memory behind that only the end of
+the editor process frees: a full reimport in one process held 46 GB. `build_project.bat` therefore runs the builder
+as a series of passes, each a fresh editor process (`CATSIM_PASS=1, 2, …`). The work is done a GLB, and then a mesh,
+at a time. Once a pass holds half of the RAM (40 percent in low-memory mode), it saves everything, records what is
+done in `tools/logs/ue_build_state.json`, and ends with `[CatBuild] CONTINUE`; the next pass carries on from there.
+`tools/logs/ue_build_world.log` collects every pass. Run by hand without `CATSIM_PASS`, one process does everything.
 
 ## Controls
 

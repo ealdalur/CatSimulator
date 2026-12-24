@@ -4,11 +4,20 @@ Cat Simulator - Unreal Editor Python world builder (UE 5.9).
 Run from the repository root (paths are resolved relative to this file, never hard-coded):
 
     <UE>/Engine/Binaries/Win64/UnrealEditor-Cmd.exe UnrealCatSim/CatSimulator.uproject ^
-        -run=pythonscript -script="<repo>/tools/ue_build_world.py" -unattended -nosplash -nullrhi
+        -run=pythonscript -script="<repo>/tools/ue_build_world.py" -unattended -nosplash -AllowCommandletRendering
+
+(the master materials can only be compiled with a renderer)
 
 Optional environment variables:
     CATSIM_STEPS     comma list of: materials,cats,world,collision,level   (default: all)
     CATSIM_REIMPORT  1 = re-import GLBs even if the assets already exist   (default: 0)
+    CATSIM_PASS      build_project.bat runs the builder as passes 1, 2, ... (separate editor processes) while a pass
+                     ends with "[CatBuild] CONTINUE": each pass works until it holds half the machine's RAM, and
+                     the next one carries on from tools/logs/ue_build_state.json (see "passes" below). Unset = one
+                     process does everything. CATSIM_PASS_BUDGET_GB overrides a pass's budget (for testing).
+    CATSIM_LOWMEM    1 = passes of 40% of the RAM instead of half, and each folder's meshes are saved and unloaded
+                     once they are done even without passes (build_project.bat sets it on machines with 16 GB of
+                     RAM or less)
 
 What it does (spec Phase 3):
     * Interchange glTF imports: the 3 cats (shared 31-bone skeleton, 27 clips) into
@@ -49,6 +58,7 @@ MAP = "/Game/Maps/MainHouse7931"
 
 STEPS = set(s.strip() for s in os.environ.get("CATSIM_STEPS", "materials,cats,world,collision,level").split(",") if s.strip())
 REIMPORT = os.environ.get("CATSIM_REIMPORT", "0") == "1"
+LOWMEM = os.environ.get("CATSIM_LOWMEM", "0") == "1"
 
 SUN_LUX = 80000.0
 # Blender-unit radiance the Glass_Frosted windows add as emissive (Cycles reference ~0.86 minus what transmits)
@@ -56,7 +66,7 @@ FROST_DAYLIGHT_GLOW = 0.65
 LUMEN_DIFFUSE_COLOR_BOOST = 1.5
 AE_HEADROOM_EV = 2.0  # gameplay auto-exposure may brighten dark rooms this far beyond the darkest Blender camera
 AE_SPEED_SCALE = 2.0  # gameplay auto-exposure adaptation speed (x the original 2.8 up / 2.2 down EV/s)
-REPORT = {"steps": sorted(STEPS), "warnings": [], "errors": [], "alignment": {}, "counts": {}}
+REPORT = {"steps": sorted(STEPS), "warnings": [], "errors": [], "alignment": {}, "counts": {}, "memory": {"lowmem": LOWMEM}}
 
 EAL = unreal.EditorAssetLibrary
 LIB = unreal.CatEditorLibrary
@@ -77,6 +87,190 @@ def error(msg):
     (build_project.bat prints these lines)."""
     REPORT["errors"].append(msg)
     log("ERROR", msg)
+
+
+# ---- memory: logged after every import and folder, so a log shows where the peak is ------------------------------
+try:
+    import ctypes
+    from ctypes import wintypes
+
+    class _ProcMem(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD), ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t), ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t), ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t), ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t), ("PrivateUsage", ctypes.c_size_t)]
+
+    class _SysMem(ctypes.Structure):
+        _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD), ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong), ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong), ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong), ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+    _K32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _K32.GetCurrentProcess.restype = wintypes.HANDLE
+    _K32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+    _K32.GlobalMemoryStatusEx.argtypes = [ctypes.c_void_p]
+except Exception:  # noqa: BLE001
+    _K32 = None
+
+GB = 1024.0 ** 3
+
+
+def _meminfo():
+    """(this process's memory counters, the system's memory status), or None where Windows can't be asked."""
+    if _K32 is None:
+        return None
+    pm = _ProcMem()
+    pm.cb = ctypes.sizeof(_ProcMem)
+    sm = _SysMem()
+    sm.dwLength = ctypes.sizeof(_SysMem)
+    if not _K32.K32GetProcessMemoryInfo(_K32.GetCurrentProcess(), ctypes.byref(pm), pm.cb) or not _K32.GlobalMemoryStatusEx(ctypes.byref(sm)):
+        return None
+    return pm, sm
+
+
+def mem(tag):
+    """Log the editor's memory (working set, peak, private commit) and the system's free RAM and commit."""
+    info = _meminfo()
+    if info is None:
+        return
+    pm, sm = info
+    m = REPORT["memory"]
+    m["peak_working_set_gb"] = round(max(m.get("peak_working_set_gb", 0.0), pm.PeakWorkingSetSize / GB), 2)
+    m["peak_private_gb"] = round(max(m.get("peak_private_gb", 0.0), pm.PrivateUsage / GB), 2)
+    m["min_free_ram_gb"] = round(min(m.get("min_free_ram_gb", 1e9), sm.ullAvailPhys / GB), 2)
+    m["min_free_commit_gb"] = round(min(m.get("min_free_commit_gb", 1e9), sm.ullAvailPageFile / GB), 2)
+    log("memory %s: editor %.1f GB (peak %.1f, committed %.1f); system free RAM %.1f of %.1f GB, free commit %.1f GB"
+        % (tag, pm.WorkingSetSize / GB, pm.PeakWorkingSetSize / GB, pm.PrivateUsage / GB,
+           sm.ullAvailPhys / GB, sm.ullTotalPhys / GB, sm.ullAvailPageFile / GB))
+
+
+# ---- passes: build_project.bat runs the builder as a series of editor processes ----------------------------------
+# Building a mesh (Nanite data, distance field, Lumen cards) leaves memory behind that no unload, garbage collection,
+# rendered frame or other allocator gives back: about 3 GB for each neighbourhood chunk, 46 GB for a whole reimport.
+# Only the end of the process frees it. So the work is done in units (one GLB's content, a mesh at a time), and once
+# this process holds more than its budget it saves everything, records what is done in tools/logs/ue_build_state.json
+# and exits with "[CatBuild] CONTINUE"; build_project.bat then starts the next pass, which carries on from there.
+# Run by hand (no CATSIM_PASS), everything happens in one process.
+PASS = int(os.environ.get("CATSIM_PASS", "0") or 0)
+UNLOAD = LOWMEM or PASS > 0  # save and unload each folder once it is done
+STATE_FILE = os.path.join(LOG_DIR, "ue_build_state.json")
+STATE = {"done": [], "imported": [], "items": {}, "acc": {}, "seconds": 0.0}
+PASS_WORK = 0  # units and meshes this process has worked on
+BUDGET_GB = None  # set by main()
+LEVEL_NEED_GB = 5.0  # what assembling the level adds (it loads every mesh)
+IMPORT_NEED_PER_MB = 0.012  # GB an import holds per MB of GLB, at its peak
+
+
+class NextPass(Exception):
+    """Raised between two units of work once this pass is over its memory budget."""
+
+
+def pass_budget_gb():
+    """The private memory one pass may hold: half of the machine's RAM, 40% in low-memory mode (which leaves room
+    for an integrated GPU's share), at least 4 GB. None when the builder runs as a single process."""
+    info = _meminfo()
+    if PASS <= 0 or info is None:
+        return None
+    if os.environ.get("CATSIM_PASS_BUDGET_GB"):
+        return float(os.environ["CATSIM_PASS_BUDGET_GB"])  # testing: another machine's budget
+    return max(4.0, info[1].ullTotalPhys / GB * (0.4 if LOWMEM else 0.5))
+
+
+def checkpoint(need_gb=0.0):
+    """Before a unit of work: hand the rest of the build to a fresh process once this one has done some work and
+    the next unit (need_gb: what it is expected to add) would take it over its budget."""
+    if BUDGET_GB is None or PASS_WORK == 0:
+        return
+    info = _meminfo()
+    if info is not None and info[0].PrivateUsage / GB + need_gb > BUDGET_GB:
+        raise NextPass("%.1f GB held + %.1f GB expected > %.1f GB budget" % (info[0].PrivateUsage / GB, need_gb, BUDGET_GB))
+
+
+def worked():
+    global PASS_WORK
+    PASS_WORK += 1
+
+
+def unit(name, need_gb=0.0):
+    """True when the named unit of work is still to be done (an earlier pass may have done it); checkpoints first."""
+    if name in STATE["done"]:
+        return False
+    checkpoint(need_gb)
+    return True
+
+
+def unit_done(name):
+    STATE["done"].append(name)
+    worked()
+
+
+def each_mesh(name, folder):
+    """A unit's static meshes as (mesh name, mesh), loaded one at a time and skipping those an earlier pass did.
+    Checkpoints before each one, so a pass can end between two meshes of the same folder."""
+    done = STATE["items"].setdefault(name, [])
+    for pth in static_mesh_paths(folder):
+        key = strip_prefix(pth.rsplit(".", 1)[-1])
+        if key in done:
+            continue
+        checkpoint()
+        sm = EAL.load_asset(pth)
+        if isinstance(sm, unreal.StaticMesh):
+            yield key, sm
+        sm = None
+        done.append(key)
+        worked()
+
+
+def _asset_path(a):
+    return a if a is None or isinstance(a, str) else a.get_path_name()
+
+
+def save_state():
+    """Everything the next pass needs: the units done, the report so far and the texture / material caches."""
+    s = dict(STATE, report=REPORT, mat_report=MAT_REPORT, phys_report=PHYS_REPORT, no_desc=sorted(_NO_DESC),
+             tex={json.dumps(list(k)): _asset_path(v) for k, v in _TEX.items()},
+             bmi={json.dumps(list(k)): [_asset_path(mi), info] for k, (mi, info) in _BMI.items()})
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(s, f)
+
+
+def load_state():
+    with open(STATE_FILE, encoding="utf-8") as f:
+        s = json.load(f)
+    for k in STATE:
+        STATE[k] = s[k]
+    REPORT.clear()
+    REPORT.update(s["report"])
+    MAT_REPORT.update(s["mat_report"])
+    PHYS_REPORT.extend(s["phys_report"])
+    _NO_DESC.update(s["no_desc"])
+    # assets made by earlier passes are cached by path and loaded when first needed
+    _TEX.update({tuple(json.loads(k)): v for k, v in s["tex"].items()})
+    _BMI.update({tuple(json.loads(k)): (v[0], v[1]) for k, v in s["bmi"].items()})
+
+
+def release_meshes(folder, tag=None):
+    """Save the folder and unload its static meshes (their import data, mesh descriptions, render and GPU buffers)
+    once the caller has dropped its references to them. The editor marks loaded assets standalone, so a garbage
+    collection alone never frees them. Later steps load what they need back from disk."""
+    if UNLOAD:
+        EAL.save_directory(folder, only_if_is_dirty=True, recursive=True)
+        pkgs = [pk for pk in (unreal.find_package(pth.split(".")[0]) for pth in static_mesh_paths(folder)) if pk]
+        if pkgs:
+            try:
+                unreal.EditorLoadingAndSavingUtils.unload_packages(pkgs)
+            except Exception as e:  # noqa: BLE001
+                log("  could not unload %s: %s" % (folder, e))
+        pkgs = None
+        unreal.SystemLibrary.collect_garbage()
+    mem(tag or folder)
+
+
+def mesh_folders(root):
+    """The folders under root that directly hold static meshes (for working through a big tree a folder at a time)."""
+    return sorted(set(pth.rsplit("/", 1)[0] for pth in static_mesh_paths(root)))
 
 
 def check_meshes(what, expected, found, folders):
@@ -256,7 +450,14 @@ def strip_prefix(name):
 
 
 def mesh_map(folder):
-    return {strip_prefix(m.get_name()): m for m in assets_in(folder, unreal.StaticMesh)}
+    # only the static meshes are loaded (found in the asset registry): loading the whole folder to filter by class
+    # also pulled every imported texture and material of the GLB into memory
+    out = {}
+    for pth in static_mesh_paths(folder):
+        m = EAL.load_asset(pth)
+        if isinstance(m, unreal.StaticMesh):
+            out[strip_prefix(m.get_name())] = m
+    return out
 
 
 IMPORT_SOURCES = {}  # content folder -> GLB it was imported from (glTF factors for the FabricSheen instances)
@@ -264,7 +465,11 @@ IMPORT_SOURCES = {}  # content folder -> GLB it was imported from (glTF factors 
 
 def ensure_import(src, dest, kind, skeleton=None):
     IMPORT_SOURCES[dest] = src
+    if dest in STATE["imported"]:
+        return  # an earlier pass of this build
     if REIMPORT or not EAL.does_directory_exist(dest) or not EAL.list_assets(dest, recursive=True, include_folder=False):
+        if os.path.isfile(src):
+            checkpoint(os.path.getsize(src) / 1048576.0 * IMPORT_NEED_PER_MB)
         if REIMPORT:
             # Interchange's replace_existing refreshes meshes and textures but keeps an existing UMaterial, so a
             # reimport silently kept materials from older exports (stale KHR_texture_transform scales on top of
@@ -277,6 +482,9 @@ def ensure_import(src, dest, kind, skeleton=None):
                     EAL.delete_directory(d)
                     log("  reimport: dropped %d stale Interchange assets in %s" % (n, d))
         interchange_import(src, dest, kind, skeleton)
+        release_meshes(dest, "after importing " + os.path.basename(src))
+        worked()
+    STATE["imported"].append(dest)
 
 
 def save_all():
@@ -655,6 +863,8 @@ def texture_asset(tid, role, extension=None, interpolation=None):
     srgb, normal = role == "color", role == "normal"
     key = (t["file"], srgb, normal)
     if key in _TEX:
+        if isinstance(_TEX[key], str):  # made by an earlier pass
+            _TEX[key] = mi_by_path(_TEX[key])
         return _TEX[key]
     stem = os.path.splitext(os.path.basename(t["file"]))[0]
     name = "T_" + re.sub(r"[^A-Za-z0-9_]", "_", stem)[:80] + ("" if srgb else "_L") + ("_N" if normal else "")
@@ -727,6 +937,9 @@ def blender_material(name, desc, M, vehicle=False):
     """The material instance for a Blender material (one per material and context, cached). Returns (instance, info).
     vehicle: the slot is on a vehicle mesh (material_model: vehicle glass calibration)."""
     if (name, vehicle) in _BMI:
+        mi, info = _BMI[(name, vehicle)]
+        if isinstance(mi, str):  # made by an earlier pass
+            _BMI[(name, vehicle)] = (mi_by_path(mi), info)
         return _BMI[(name, vehicle)]
     import zlib
     # Emission in the sun's units (SUN_LUX / sun strength, ~2760x): Blender radiance 1 = a white wall under a sun of
@@ -794,7 +1007,7 @@ def original_slot_material(sm, slot, current):
 
 def remap_mesh_materials(sm, M, vehicle_paint_names=None):
     """Assign every slot the instance built from its Blender material description (_materials.json)."""
-    changed = 0
+    slots, mats = [], []
     no_shadow = []
     for i, st in enumerate(sm.get_editor_property("static_materials")):
         mi = st.get_editor_property("material_interface")
@@ -816,8 +1029,10 @@ def remap_mesh_materials(sm, M, vehicle_paint_names=None):
                 _NO_DESC.add(slot)
                 warn("no _materials.json entry for slot %s (%s): Interchange material kept" % (slot, sm.get_name()))
         if new is not None and new != mi:
-            sm.set_material(i, new)
-            changed += 1
+            slots.append(i)
+            mats.append(new)
+    # all slots in one rebuild (set_material rebuilds the mesh for every slot)
+    changed = LIB.set_materials(sm, slots, mats) if slots else 0
     if no_shadow:
         # shadow rays pass these surfaces in Cycles (Light Path -> Transparent): no raster shadow either
         n = LIB.set_material_sections_cast_shadow(sm, no_shadow, False)
@@ -847,100 +1062,143 @@ def check_bounds(sm, mn, mx, tag):
     return err
 
 
+def mesh_names(folders):
+    """The static mesh names in some folders, from the asset registry (nothing is loaded)."""
+    return set(strip_prefix(pth.rsplit(".", 1)[-1]) for f in folders for pth in static_mesh_paths(f))
+
+
 def build_world(M):
+    """Imports and prepares the world's meshes a GLB at a time (one unit each, see "passes" above)."""
     layout = load_manifest("_hero_layout.json")
     inst = load_manifest("_instances.json")
+    acc = STATE["acc"]
+    mem("world start")
     # ---- hero zones
+    hero_entry = {e["mesh"]: e for e in layout["hero_static"]}
     for zone, folder in HERO_FOLDERS.items():
-        ensure_import(os.path.join(RAW, "Hero", "hero_%s.glb" % zone), folder, "static")
-    hero = {}
-    for folder in HERO_FOLDERS.values():
-        hero.update(mesh_map(folder))
-    check_meshes("house", [e["mesh"] for e in layout["hero_static"]], hero, HERO_FOLDERS.values())
-    worst = 0.0
-    for e in layout["hero_static"]:
-        sm = hero.get(e["mesh"])
-        if sm is None:
+        u = "hero:" + zone
+        if not unit(u):
             continue
-        worst = max(worst, check_bounds(sm, e["bbox_min_ue"], e["bbox_max_ue"], "hero_bbox_err"))
-        remap_mesh_materials(sm, M)
-        REPORT["counts"]["lumen_cards_raised"] = REPORT["counts"].get("lumen_cards_raised", 0) + set_lumen_cards(sm)
+        ensure_import(os.path.join(RAW, "Hero", "hero_%s.glb" % zone), folder, "static")
+        for name, sm in each_mesh(u, folder):
+            e = hero_entry.get(name)
+            if e is None:
+                continue
+            acc["hero_worst"] = max(acc.get("hero_worst", 0.0), check_bounds(sm, e["bbox_min_ue"], e["bbox_max_ue"], "hero_bbox_err"))
+            remap_mesh_materials(sm, M)
+            REPORT["counts"]["lumen_cards_raised"] = REPORT["counts"].get("lumen_cards_raised", 0) + set_lumen_cards(sm)
+        sm = None
+        release_meshes(folder)
+        unit_done(u)
+    # ---- doors / props
+    if unit("doors"):
+        ensure_import(os.path.join(RAW, "Doors", "doors_hero.glb"), "/Game/World/Doors", "static")
+        for _, sm in each_mesh("doors", "/Game/World/Doors"):
+            remap_mesh_materials(sm, M)
+            set_lumen_cards(sm)
+        sm = None
+        release_meshes("/Game/World/Doors")
+        unit_done("doors")
+    props = load_manifest("props_manifest.json")["props"]
+    prop_names = set(p["mesh"] for p in props)
+    for zone in PROP_ZONES:
+        u, folder = "props:" + zone, "/Game/World/Props/%s" % zone
+        if not unit(u):
+            continue
+        ensure_import(os.path.join(RAW, "Props", "props_%s.glb" % zone), folder, "static")
+        for name, sm in each_mesh(u, folder):
+            if name not in prop_names:
+                continue
+            b = sm.get_bounding_box()
+            c = [(b.min.x + b.max.x) * 0.5, (b.min.y + b.max.y) * 0.5, (b.min.z + b.max.z) * 0.5]
+            acc["props_worst"] = max(acc.get("props_worst", 0.0), max(abs(x) for x in c))
+            remap_mesh_materials(sm, M)
+            set_lumen_cards(sm)
+        sm = None
+        release_meshes(folder)
+        unit_done(u)
+    # ---- neighbourhood + vehicles + grass + sky
+    chunk_entry = {c["mesh"]: c for c in inst["nb_chunks"]}
+    for i in range(nb_chunk_files()):
+        u, folder = "chunks:%02d" % i, "/Game/World/NeighborhoodInstances/Chunks/%02d" % i
+        if not unit(u):
+            continue
+        ensure_import(os.path.join(RAW, "Instances", "nb_chunks_%02d.glb" % i), folder, "static")
+        for name, sm in each_mesh(u, folder):
+            c = chunk_entry.get(name)
+            if c is None:
+                continue
+            acc["chunks_worst"] = max(acc.get("chunks_worst", 0.0), check_bounds(sm, c["bbox_min_ue"], c["bbox_max_ue"], "chunk_bbox_err"))
+            remap_mesh_materials(sm, M)
+        sm = None
+        release_meshes(folder)
+        unit_done(u)
+    if unit("ism"):
+        folder = "/Game/World/NeighborhoodInstances/ISM"
+        ensure_import(os.path.join(RAW, "Instances", "nb_instanced.glb"), folder, "static")
+        for _, sm in each_mesh("ism", folder):
+            remap_mesh_materials(sm, M)
+        sm = None
+        release_meshes(folder)
+        unit_done("ism")
+    if unit("vehicles"):
+        folder = "/Game/World/NeighborhoodInstances/Vehicles"
+        ensure_import(os.path.join(RAW, "Instances", "vehicles.glb"), folder, "static")
+        paths = {strip_prefix(pth.rsplit(".", 1)[-1]): pth for pth in static_mesh_paths(folder)}
+        done = STATE["items"].setdefault("vehicles", [])
+        for n, v in enumerate(inst["veh"]):
+            if n in done or v["mesh"] not in paths:
+                continue
+            checkpoint()
+            sm = EAL.load_asset(paths[v["mesh"]])
+            if isinstance(sm, unreal.StaticMesh):
+                remap_mesh_materials(sm, M, [p for p in (v.get("paint_material_names") or []) if is_body_paint(p)])
+            sm = None
+            done.append(n)
+            worked()
+        release_meshes(folder)
+        unit_done("vehicles")
+    if unit("grass_sky"):
+        ensure_import(os.path.join(RAW, "Instances", "grass_tuft.glb"), "/Game/World/Grass/Import", "static")
+        ensure_import(os.path.join(RAW, "Sky", "environment_sky.exr"), "/Game/World/Sky/Lighting", "sky")
+        ensure_import(os.path.join(RAW, "Sky", "environment_sky_visible.exr"), "/Game/World/Sky/Visible", "sky")
+        tuft = [m for k, m in mesh_map("/Game/World/Grass/Import").items() if k in ("GrassTuft", "grass_tuft")]
+        if tuft:
+            b = tuft[0].get_bounding_box()
+            mi = LIB.make_instance_from(None, M["grass"], "/Game/World/Grass/M_GrassTuft")
+            unreal.MaterialEditingLibrary.set_material_instance_scalar_parameter_value(mi, "TuftHeight", max(1.0, b.max.z - b.min.z))
+            unreal.MaterialEditingLibrary.update_material_instance(mi)
+            tuft[0].set_material(0, mi)
+            if not EAL.does_asset_exist("/Game/World/Grass/SM_GrassTuft"):
+                EAL.duplicate_loaded_asset(tuft[0], "/Game/World/Grass/SM_GrassTuft")
+        # sky dome material instance
+        vis = assets_in("/Game/World/Sky/Visible", unreal.TextureCube)
+        lit = assets_in("/Game/World/Sky/Lighting", unreal.TextureCube)
+        if not lit:
+            warn("environment_sky.exr did not import as a TextureCube: %s" % [a.get_class().get_name() for a in assets_in("/Game/World/Sky/Lighting")])
+        k = SUN_LUX / load_manifest("lighting_manifest.json")["sun"]["strength_w_m2"]
+        sky_mi = LIB.make_instance_from(None, M["sky"], "/Game/Materials/MI_SkyDome")
+        if vis:
+            unreal.MaterialEditingLibrary.set_material_instance_texture_parameter_value(sky_mi, "SkyCube", vis[0])
+        unreal.MaterialEditingLibrary.set_material_instance_scalar_parameter_value(sky_mi, "SkyScale", k)
+        unreal.MaterialEditingLibrary.update_material_instance(sky_mi)
+        tuft = vis = lit = mi = sky_mi = None
+        unit_done("grass_sky")
+    # ---- what the units found
+    check_meshes("house", [e["mesh"] for e in layout["hero_static"]], mesh_names(HERO_FOLDERS.values()), HERO_FOLDERS.values())
+    worst = acc.get("hero_worst", 0.0)
     REPORT["alignment"]["hero_worst_err_uu"] = worst
     log("hero alignment worst error %.3f UU" % worst)
     if worst >= 0.5:
         warn("hero alignment error %.3f UU exceeds 0.5 UU" % worst)
-    # ---- doors / props
-    ensure_import(os.path.join(RAW, "Doors", "doors_hero.glb"), "/Game/World/Doors", "static")
-    for zone in PROP_ZONES:
-        ensure_import(os.path.join(RAW, "Props", "props_%s.glb" % zone), "/Game/World/Props/%s" % zone, "static")
-    for sm in mesh_map("/Game/World/Doors").values():
-        remap_mesh_materials(sm, M)
-        set_lumen_cards(sm)
-    props = load_manifest("props_manifest.json")["props"]
-    pm = {}
-    for zone in PROP_ZONES:
-        pm.update(mesh_map("/Game/World/Props/%s" % zone))
-    check_meshes("prop", [p["mesh"] for p in props], pm, ["/Game/World/Props/%s" % z for z in PROP_ZONES])
-    perr = 0.0
-    for p in props:
-        sm = pm.get(p["mesh"])
-        if sm is None:
-            continue
-        b = sm.get_bounding_box()
-        c = [(b.min.x + b.max.x) * 0.5, (b.min.y + b.max.y) * 0.5, (b.min.z + b.max.z) * 0.5]
-        perr = max(perr, max(abs(x) for x in c))
-        remap_mesh_materials(sm, M)
-        set_lumen_cards(sm)
-    REPORT["alignment"]["props_worst_center_err_uu"] = perr
-    # ---- neighbourhood + vehicles + grass + sky
-    for i in range(nb_chunk_files()):
-        ensure_import(os.path.join(RAW, "Instances", "nb_chunks_%02d.glb" % i), "/Game/World/NeighborhoodInstances/Chunks/%02d" % i, "static")
-    ensure_import(os.path.join(RAW, "Instances", "nb_instanced.glb"), "/Game/World/NeighborhoodInstances/ISM", "static")
-    ensure_import(os.path.join(RAW, "Instances", "vehicles.glb"), "/Game/World/NeighborhoodInstances/Vehicles", "static")
-    ensure_import(os.path.join(RAW, "Instances", "grass_tuft.glb"), "/Game/World/Grass/Import", "static")
-    ensure_import(os.path.join(RAW, "Sky", "environment_sky.exr"), "/Game/World/Sky/Lighting", "sky")
-    ensure_import(os.path.join(RAW, "Sky", "environment_sky_visible.exr"), "/Game/World/Sky/Visible", "sky")
-    chunks = {}
-    for i in range(nb_chunk_files()):
-        chunks.update(mesh_map("/Game/World/NeighborhoodInstances/Chunks/%02d" % i))
-    check_meshes("neighbourhood", [c["mesh"] for c in inst["nb_chunks"]], chunks,
-                 ["/Game/World/NeighborhoodInstances/Chunks/%02d" % i for i in range(nb_chunk_files())])
-    cerr = 0.0
-    for c in inst["nb_chunks"]:
-        sm = chunks.get(c["mesh"])
-        if sm is None:
-            continue
-        cerr = max(cerr, check_bounds(sm, c["bbox_min_ue"], c["bbox_max_ue"], "chunk_bbox_err"))
-        remap_mesh_materials(sm, M)
-    REPORT["alignment"]["chunks_worst_err_uu"] = cerr
-    for sm in mesh_map("/Game/World/NeighborhoodInstances/ISM").values():
-        remap_mesh_materials(sm, M)
-    veh = mesh_map("/Game/World/NeighborhoodInstances/Vehicles")
-    for v in inst["veh"]:
-        sm = veh.get(v["mesh"])
-        if sm is not None:
-            remap_mesh_materials(sm, M, [n for n in (v.get("paint_material_names") or []) if is_body_paint(n)])
-    tuft = [m for k, m in mesh_map("/Game/World/Grass/Import").items() if k in ("GrassTuft", "grass_tuft")]
-    if tuft:
-        b = tuft[0].get_bounding_box()
-        mi = LIB.make_instance_from(None, M["grass"], "/Game/World/Grass/M_GrassTuft")
-        unreal.MaterialEditingLibrary.set_material_instance_scalar_parameter_value(mi, "TuftHeight", max(1.0, b.max.z - b.min.z))
-        unreal.MaterialEditingLibrary.update_material_instance(mi)
-        tuft[0].set_material(0, mi)
-        if not EAL.does_asset_exist("/Game/World/Grass/SM_GrassTuft"):
-            EAL.duplicate_loaded_asset(tuft[0], "/Game/World/Grass/SM_GrassTuft")
-    # sky dome material instance
-    vis = assets_in("/Game/World/Sky/Visible", unreal.TextureCube)
-    lit = assets_in("/Game/World/Sky/Lighting", unreal.TextureCube)
-    if not lit:
-        warn("environment_sky.exr did not import as a TextureCube: %s" % [a.get_class().get_name() for a in assets_in("/Game/World/Sky/Lighting")])
-    k = SUN_LUX / load_manifest("lighting_manifest.json")["sun"]["strength_w_m2"]
-    sky_mi = LIB.make_instance_from(None, M["sky"], "/Game/Materials/MI_SkyDome")
-    if vis:
-        unreal.MaterialEditingLibrary.set_material_instance_texture_parameter_value(sky_mi, "SkyCube", vis[0])
-    unreal.MaterialEditingLibrary.set_material_instance_scalar_parameter_value(sky_mi, "SkyScale", k)
-    unreal.MaterialEditingLibrary.update_material_instance(sky_mi)
+    prop_folders = ["/Game/World/Props/%s" % z for z in PROP_ZONES]
+    check_meshes("prop", [p["mesh"] for p in props], mesh_names(prop_folders), prop_folders)
+    REPORT["alignment"]["props_worst_center_err_uu"] = acc.get("props_worst", 0.0)
+    chunk_folders = ["/Game/World/NeighborhoodInstances/Chunks/%02d" % i for i in range(nb_chunk_files())]
+    check_meshes("neighbourhood", [c["mesh"] for c in inst["nb_chunks"]], mesh_names(chunk_folders), chunk_folders)
+    REPORT["alignment"]["chunks_worst_err_uu"] = acc.get("chunks_worst", 0.0)
     save_all()
+    mem("world done")
 
 
 # ------------------------------------------------------------------------------------------------
@@ -952,33 +1210,54 @@ FOLIAGE_KEYWORDS = ["Stem", "Leaf", "Leaves", "Vine", "Foliage", "Frond", "Petal
 
 
 def build_collision():
-    n_cas = n_cvx = 0
-    for folder in list(HERO_FOLDERS.values()) + ["/Game/World/Doors", "/Game/World/NeighborhoodInstances"]:
+    """A mesh folder per unit (see "passes" above)."""
+    acc = STATE["acc"]
+    mem("collision start")
+    cas_roots = list(HERO_FOLDERS.values()) + ["/Game/World/Doors", "/Game/World/NeighborhoodInstances"]
+    for folder in [f for root in cas_roots for f in mesh_folders(root)]:
+        u = "collision:" + folder
+        if not unit(u):
+            continue
         for sm in assets_in(folder, unreal.StaticMesh):
             info = LIB.set_complex_as_simple(sm, True)
-            if n_cas < 3 or "has_tri=0" in info:
+            n = acc.get("n_cas", 0)
+            if n < 3 or "has_tri=0" in info:
                 log("complex collision", sm.get_name(), info)
             if "has_tri=0" in info:
                 warn("no triangle collision for %s (%s)" % (sm.get_name(), info))
-            n_cas += 1
+            acc["n_cas"] = n + 1
+        sm = None
+        release_meshes(folder, "collision " + folder)
+        unit_done(u)
     props = {p["mesh"]: p for p in load_manifest("props_manifest.json")["props"]}
     for zone in PROP_ZONES:
-        for name, sm in mesh_map("/Game/World/Props/%s" % zone).items():
+        u, folder = "collision:props:" + zone, "/Game/World/Props/%s" % zone
+        if not unit(u):
+            continue
+        for name, sm in mesh_map(folder).items():
             p = props.get(name)
             small = p is not None and max(p["size_cm"]) < 6.0
             info = LIB.set_simple_collision(sm, not small, 4, FOLIAGE_KEYWORDS)
-            if n_cvx < 3 or "excluded_sections=0" not in info:
+            n = acc.get("n_cvx", 0)
+            if n < 3 or "excluded_sections=0" not in info:
                 log("prop collision", name, info)
-            n_cvx += 1
-    for sm in assets_in("/Game/World/Grass", unreal.StaticMesh):
-        LIB.set_simple_collision(sm, False, 1, [])
-        bs = sm.get_editor_property("body_setup")
-        if bs:
-            set_enum(bs, "collision_trace_flag", "DEFAULT")
-    REPORT["counts"]["complex_as_simple_meshes"] = n_cas
-    REPORT["counts"]["convex_prop_meshes"] = n_cvx
-    log("collision: %d ComplexAsSimple, %d prop convex/box" % (n_cas, n_cvx))
+            acc["n_cvx"] = n + 1
+        sm = None
+        release_meshes(folder, "collision props " + zone)
+        unit_done(u)
+    if unit("collision:grass"):
+        for sm in assets_in("/Game/World/Grass", unreal.StaticMesh):
+            LIB.set_simple_collision(sm, False, 1, [])
+            bs = sm.get_editor_property("body_setup")
+            if bs:
+                set_enum(bs, "collision_trace_flag", "DEFAULT")
+        sm = bs = None
+        unit_done("collision:grass")
+    REPORT["counts"]["complex_as_simple_meshes"] = acc.get("n_cas", 0)
+    REPORT["counts"]["convex_prop_meshes"] = acc.get("n_cvx", 0)
+    log("collision: %d ComplexAsSimple, %d prop convex/box" % (acc.get("n_cas", 0), acc.get("n_cvx", 0)))
     save_all()
+    mem("collision done")
 
 
 # ------------------------------------------------------------------------------------------------
@@ -1376,31 +1655,58 @@ def stage_manifests():
     log("staged %d manifests into Content/Data" % n)
 
 
-def main():
-    t0 = time.time()
-    os.makedirs(LOG_DIR, exist_ok=True)
-    stage_manifests()
-    M = build_masters() if "materials" in STEPS else load_masters()
-    if "cats" in STEPS:
-        build_cats(M)
-    if "world" in STEPS:
-        build_world(M)
-        write_material_reports()
-        if REPORT["errors"]:
-            # a map without the house would load as sky, cats and glass; stop before it is saved
-            REPORT["seconds"] = round(time.time() - t0, 1)
-            with open(os.path.join(LOG_DIR, "ue_build_report.json"), "w", encoding="utf-8") as f:
-                json.dump(REPORT, f, indent=1)
-            log("FAILED with %d errors (the map was not saved) -> tools/logs/ue_build_report.json" % len(REPORT["errors"]))
-            return
-    if "collision" in STEPS:
-        build_collision()
-    if "level" in STEPS:
-        build_level(M)
-    REPORT["seconds"] = round(time.time() - t0, 1)
+def write_report(t0):
+    REPORT["seconds"] = round(STATE["seconds"] + time.time() - t0, 1)
+    REPORT["memory"]["passes"] = max(PASS, 1)
     with open(os.path.join(LOG_DIR, "ue_build_report.json"), "w", encoding="utf-8") as f:
         json.dump(REPORT, f, indent=1)
-    log("DONE in %.1fs, %d warnings -> tools/logs/ue_build_report.json" % (time.time() - t0, len(REPORT["warnings"])))
+    if os.path.isfile(STATE_FILE):
+        os.remove(STATE_FILE)
+
+
+def main():
+    global BUDGET_GB
+    t0 = time.time()
+    os.makedirs(LOG_DIR, exist_ok=True)
+    if PASS > 1:
+        load_state()
+    else:
+        stage_manifests()
+    BUDGET_GB = pass_budget_gb()
+    if BUDGET_GB is not None:
+        log("pass %d: memory budget %.1f GB" % (PASS, BUDGET_GB))
+    try:
+        if "materials" in STEPS and unit("materials"):
+            M = build_masters()
+            unit_done("materials")
+        else:
+            M = load_masters()
+        if "cats" in STEPS and unit("cats"):
+            build_cats(M)
+            unit_done("cats")
+        if "world" in STEPS:
+            build_world(M)
+            write_material_reports()
+            if REPORT["errors"]:
+                # a map without the house would load as sky, cats and glass; stop before it is saved
+                write_report(t0)
+                log("FAILED with %d errors (the map was not saved) -> tools/logs/ue_build_report.json" % len(REPORT["errors"]))
+                return
+        if "collision" in STEPS:
+            build_collision()
+        if "level" in STEPS and unit("level", LEVEL_NEED_GB):
+            build_level(M)
+            mem("level done")
+            unit_done("level")
+    except NextPass as e:
+        save_all()
+        STATE["seconds"] += time.time() - t0
+        save_state()
+        mem("end of pass %d" % PASS)
+        log("CONTINUE in pass %d (%s)" % (PASS + 1, e))
+        return
+    write_report(t0)
+    log("DONE in %.1fs, %d warnings -> tools/logs/ue_build_report.json" % (REPORT["seconds"], len(REPORT["warnings"])))
 
 
 main()

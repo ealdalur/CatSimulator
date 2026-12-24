@@ -118,4 +118,13 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
 	static bool SetMaxLumenMeshCards(UStaticMesh* Mesh, int32 Cards);
+
+	/**
+	 * UStaticMesh::SetMaterial for several slots at once (Materials[i] goes to slot MaterialIndices[i]), with a
+	 * single rebuild. SetMaterial rebuilds the whole mesh (Nanite, distance field, Lumen cards) on every call, and
+	 * each build leaves memory behind in the editor process until it exits. No undo transaction. Returns the
+	 * number of slots set.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
+	static int32 SetMaterials(UStaticMesh* Mesh, const TArray<int32>& MaterialIndices, const TArray<UMaterialInterface*>& Materials);
 };

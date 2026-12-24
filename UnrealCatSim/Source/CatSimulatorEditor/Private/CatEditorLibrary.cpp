@@ -1144,6 +1144,72 @@ bool UCatEditorLibrary::SetMaxLumenMeshCards(UStaticMesh* Mesh, int32 Cards)
 	return bChanged;
 }
 
+int32 UCatEditorLibrary::SetMaterials(UStaticMesh* Mesh, const TArray<int32>& MaterialIndices, const TArray<UMaterialInterface*>& Materials)
+{
+	if (!Mesh || MaterialIndices.Num() != Materials.Num())
+	{
+		return 0;
+	}
+	TArray<FStaticMaterial>& Static = Mesh->GetStaticMaterials();
+	// as SetMaterial: the mesh descriptions are loaded before the change
+	for (int32 L = 0; L < Mesh->GetNumSourceModels(); ++L)
+	{
+		Mesh->GetMeshDescription(L);
+	}
+	FProperty* ChangedProperty = FindFProperty<FProperty>(UStaticMesh::StaticClass(), UStaticMesh::GetStaticMaterialsName());
+	check(ChangedProperty);
+	Mesh->PreEditChange(ChangedProperty);
+	int32 Set = 0;
+	for (int32 I = 0; I < MaterialIndices.Num(); ++I)
+	{
+		const int32 Index = MaterialIndices[I];
+		UMaterialInterface* NewMaterial = Materials[I];
+		if (!Static.IsValidIndex(Index))
+		{
+			continue;
+		}
+		Static[Index].MaterialInterface = NewMaterial;
+		++Set;
+		if (!NewMaterial)
+		{
+			continue;
+		}
+		// SetMaterial's slot-name defaults
+		if (Static[Index].MaterialSlotName == NAME_None)
+		{
+			Static[Index].MaterialSlotName = NewMaterial->GetFName();
+		}
+		if (Static[Index].ImportedMaterialSlotName == NAME_None)
+		{
+			auto IsUnique = [&Static, Index](const FName TestName)
+			{
+				for (int32 M = 0; M < Static.Num(); ++M)
+				{
+					if (M != Index && Static[M].ImportedMaterialSlotName == TestName)
+					{
+						return false;
+					}
+				}
+				return true;
+			};
+			FString SlotName = NewMaterial->GetName();
+			for (int32 Counter = 1; !IsUnique(FName(*SlotName)); ++Counter)
+			{
+				SlotName = NewMaterial->GetName() + TEXT("_") + FString::FromInt(Counter);
+			}
+			Static[Index].ImportedMaterialSlotName = FName(*SlotName);
+		}
+	}
+	FPropertyChangedEvent PropertyUpdateStruct(ChangedProperty);
+	Mesh->PostEditChangeProperty(PropertyUpdateStruct);
+	if (Mesh->GetBodySetup())
+	{
+		Mesh->GetBodySetup()->CreatePhysicsMeshes();
+	}
+	Mesh->MarkPackageDirty();
+	return Set;
+}
+
 FString UCatEditorLibrary::SetComplexAsSimple(UStaticMesh* Mesh, bool bEnable)
 {
 	if (!Mesh)

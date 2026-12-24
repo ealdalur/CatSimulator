@@ -7,7 +7,8 @@ rem                      [/gfxaudit] [/rerender] [/lowmem] [/nolowmem]
 rem
 rem    Low-memory mode (automatic with 16 GB of RAM or less; force with /lowmem, turn off with /nolowmem): the world
 rem    builder runs 2 shader compilers instead of one per core minus 3, and caps the memory of Unreal's parallel mesh
-rem    builds at 3 GB. Slower, but it does not run the machine (and an integrated GPU that shares its RAM) out of memory.
+rem    builds at 3 GB, and the world builder's passes (below) stop at 40 percent of the RAM instead of half (CATSIM_LOWMEM=1).
+rem    Slower, but it does not run the machine (and an integrated GPU sharing its RAM) out of memory.
 rem
 rem    1. Blender export   tools\export_to_unreal.py  (only when RawImports is missing, or /reexport).
 rem                        Models\House\house_replica.blend is opened read-only and never saved.
@@ -15,7 +16,9 @@ rem                        A fresh export always implies /reimport: the world bu
 rem                        content imported from the previous export and mixes it with the new manifests.
 rem    2. UBT            CatSimulatorEditor (+ CatSimulator game target unless /nogame), Win64 Development.
 rem    3. World builder    tools\ue_build_world.py in UnrealEditor-Cmd (skip with /noworld,
-rem                        force a fresh Interchange import with /reimport).
+rem                        force a fresh Interchange import with /reimport). Built in passes: building meshes leaves
+rem                        memory behind that only the end of the editor process frees, so once a pass holds half
+rem                        the RAM it saves its work and exits, and the next pass carries on in a fresh process.
 rem    4. /test            runs the CatSim.* automation tests.
 rem    5. /verify          runs the in-map gameplay verification (-CatVerify) and prints the report path.
 rem    6. /gfxaudit        graphics audit: Cycles ground truth for every authored camera + three-cat showcases
@@ -85,11 +88,14 @@ if "%LOWMEM%"=="auto" (
     if defined RAM_GB if !RAM_GB! LEQ 16 set "LOWMEM=1"
 )
 set "UE_MEM_ARGS="
+set "CATSIM_LOWMEM="
 if "%LOWMEM%"=="1" (
     rem Unreal starts logical cores minus NumUnusedShaderCompilingThreads shader compile workers: leave all but 2 unused.
     rem Editor.AsyncAssetCompilationMaxMemoryUsage, in GB, makes the mesh builder lower its concurrency to stay under it.
     set /a SCW_UNUSED=NUMBER_OF_PROCESSORS-2
     if !SCW_UNUSED! LSS 0 set "SCW_UNUSED=0"
+    rem the world builder passes stop at 40 percent of the RAM
+    set "CATSIM_LOWMEM=1"
     set "UE_MEM_ARGS=-ini:Engine:[DevOptions.Shaders]:NumUnusedShaderCompilingThreads=!SCW_UNUSED!,[ConsoleVariables]:Editor.AsyncAssetCompilationMaxMemoryUsage=3"
     echo [build] Low-memory mode ^(!RAM_GB! GB RAM^): 2 shader compilers, mesh builds capped at 3 GB - slower, but stays in memory
 ) else (
@@ -146,7 +152,7 @@ if "%DO_WORLD%"=="1" (
     pushd "%PROJ_DIR%"
     rem The commandlet exit code counts Interchange's informational glTF material messages as errors;
     rem success is judged from the saved map and the builder report instead.
-    "%UE_CMD%" "%UPROJECT%" -run=pythonscript -script="%ROOT%\tools\ue_build_world.py" -unattended -nosplash -AllowCommandletRendering !UE_MEM_ARGS! -stdout -FullStdOutLogOutput > "%LOGDIR%\ue_build_world.log" 2>&1
+    call :world_builder
     popd
     if not exist "%PROJ_DIR%\Content\Maps\MainHouse7931.umap" (
         echo [build] ERROR: world builder did not save the map, see tools\logs\ue_build_world.log
@@ -213,6 +219,29 @@ if "%DO_GFX%"=="1" (
 
 echo [build] Done.
 exit /b 0
+
+:world_builder
+rem Runs the world builder in passes (separate editor processes) until one ends without "[CatBuild] CONTINUE".
+rem ue_build_world.log collects every pass. Each pass first writes its own log: shader compile workers that
+rem outlive a pass keep its output file open, so the next pass could not write to the same file.
+set "WB_PASS=0"
+if exist "%LOGDIR%\ue_build_state.json" del "%LOGDIR%\ue_build_state.json"
+del "%LOGDIR%\ue_build_world_pass*.log" > nul 2>&1
+type nul > "%LOGDIR%\ue_build_world.log"
+:world_pass
+set /a WB_PASS+=1
+set "CATSIM_PASS=!WB_PASS!"
+set "WB_LOG=%LOGDIR%\ue_build_world_pass!WB_PASS!.log"
+"%UE_CMD%" "%UPROJECT%" -run=pythonscript -script="%ROOT%\tools\ue_build_world.py" -unattended -nosplash -AllowCommandletRendering !UE_MEM_ARGS! -stdout -FullStdOutLogOutput > "!WB_LOG!" 2>&1
+type "!WB_LOG!" >> "%LOGDIR%\ue_build_world.log"
+findstr /c:"[CatBuild] CONTINUE" "!WB_LOG!" > nul
+if errorlevel 1 exit /b 0
+if !WB_PASS! GEQ 60 (
+    echo [build] ERROR: the world builder is still not done after !WB_PASS! passes
+    exit /b 0
+)
+echo [build]   pass !WB_PASS! reached its memory budget and saved its work - continuing in a fresh editor process
+goto world_pass
 
 :report_warnings
 for /f "usebackq delims=" %%L in (`findstr /r /c:"warning [A-Z][A-Z]*[0-9]" /c:"error [A-Z][A-Z]*[0-9]" "%~1"`) do echo     %%L
