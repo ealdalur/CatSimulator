@@ -1,6 +1,17 @@
 #include "CatTypes.h"
+#include "HAL/IConsoleManager.h"
 
 DEFINE_LOG_CATEGORY(LogCatSim);
+
+static TAutoConsoleVariable<int32> CVarCatCollisionFixes(
+	TEXT("cat.CollisionFixes"), 1,
+	TEXT("1: cats keep head, rump and ears out of walls, glass, ceilings and each other; mantles are swept; standing up checks for room; ")
+	TEXT("doors stop at cats; door and prop glass is solid. 0: the old capsule-only behaviour (for comparisons)."));
+
+bool CatCollision::FixesEnabled()
+{
+	return CVarCatCollisionFixes.GetValueOnGameThread() != 0;
+}
 
 namespace CatClips
 {

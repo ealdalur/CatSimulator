@@ -3,7 +3,10 @@
 #include "CatCharacter.h"
 #include "CatAudioSubsystem.h"
 #include "CatEventSubsystem.h"
+#include "Components/CapsuleComponent.h"
+#include "Components/SphereComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "EngineUtils.h"
 #include "Engine/World.h"
 
 AInteractableDoor::AInteractableDoor()
@@ -23,8 +26,10 @@ AInteractableDoor::AInteractableDoor()
 	LeafGlass = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("LeafGlass"));
 	LeafGlass->SetupAttachment(Leaf);
 	LeafGlass->SetMobility(EComponentMobility::Movable);
-	LeafGlass->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-	LeafGlass->SetCanEverAffectNavigation(false);
+	// The pane is part of the door: before it had its own mesh it was solid, and cats walked through closed glass doors.
+	LeafGlass->SetCollisionProfileName(UCollisionProfile::BlockAllDynamic_ProfileName);
+	LeafGlass->SetCanEverAffectNavigation(true);
+	LeafGlass->bFillCollisionUnderneathForNavmesh = false;
 	LeafGlass->SetGenerateOverlapEvents(false);
 	LeafGlass->SetCastShadow(false);
 }
@@ -41,9 +46,60 @@ void AInteractableDoor::OnConstruction(const FTransform& Transform)
 	ApplyPose(Current);
 }
 
+void AInteractableDoor::ApplyCollisionFixes()
+{
+	const bool bSolid = CatCollision::FixesEnabled() && LeafGlass->GetStaticMesh() != nullptr;
+	LeafGlass->SetCollisionEnabled(bSolid ? ECollisionEnabled::QueryAndPhysics : ECollisionEnabled::NoCollision);
+}
+
+void AInteractableDoor::SetAffectsNavigation(bool bAffects)
+{
+	Leaf->SetCanEverAffectNavigation(bAffects);
+	LeafGlass->SetCanEverAffectNavigation(bAffects && LeafGlass->GetStaticMesh() != nullptr);
+}
+
+TArray<ACatCharacter*> AInteractableDoor::CatsInLeaf() const
+{
+	TArray<ACatCharacter*> Out;
+	FBox Box = Leaf->Bounds.GetBox();
+	if (LeafGlass->GetStaticMesh())
+	{
+		Box += LeafGlass->Bounds.GetBox();
+	}
+	Box = Box.ExpandBy(40.f);
+	for (TActorIterator<ACatCharacter> It(GetWorld()); It; ++It)
+	{
+		ACatCharacter* C = *It;
+		if (!Box.IsInside(C->GetActorLocation()))
+		{
+			continue;
+		}
+		const UCapsuleComponent* Cap = C->GetCapsuleComponent();
+		bool bIn = false;
+		for (const UStaticMeshComponent* Part : { Leaf.Get(), LeafGlass.Get() })
+		{
+			if (bIn || !Part->GetStaticMesh() || !Part->IsCollisionEnabled())
+			{
+				continue;
+			}
+			bIn = Part->OverlapComponent(Cap->GetComponentLocation(), Cap->GetComponentQuat(), Cap->GetCollisionShape());
+			for (const USphereComponent* S : { C->HeadBody.Get(), C->RumpBody.Get() })
+			{
+				bIn = bIn || (S && Part->OverlapComponent(S->GetComponentLocation(), FQuat::Identity, S->GetCollisionShape()));
+			}
+		}
+		if (bIn)
+		{
+			Out.Add(C);
+		}
+	}
+	return Out;
+}
+
 void AInteractableDoor::BeginPlay()
 {
 	Super::BeginPlay();
+	ApplyCollisionFixes();
 	ClosedTransform = GetActorTransform();
 	if (DoorType == ECatDoorType::Hinged)
 	{
@@ -102,7 +158,7 @@ void AInteractableDoor::StartMove(float NewTarget)
 	NumToggles++;
 	// Out of the navmesh while it swings, back in once at the final pose: one tile rebuild per move instead of one
 	// per frame of motion (the AI sees the doorway as passable for the half second it moves).
-	Leaf->SetCanEverAffectNavigation(false);
+	SetAffectsNavigation(false);
 	if (UCatAudioSubsystem* A = UCatAudioSubsystem::Get(this))
 	{
 		const FVector At = Leaf->Bounds.Origin;
@@ -189,7 +245,7 @@ void AInteractableDoor::ResetToInitial()
 	{
 		ApplyPose(Current);
 	}
-	Leaf->SetCanEverAffectNavigation(true);
+	SetAffectsNavigation(true);
 }
 
 bool AInteractableDoor::HandlePawSwipe(ACatCharacter* Swiper, const FVector& PawLocation, const FVector& SwipeDirection)
@@ -210,13 +266,37 @@ void AInteractableDoor::Tick(float Dt)
 	const float A = FMath::Clamp(MoveT, 0.f, 1.f);
 	// ease-out swing with a tiny settle; sliding/overhead use smooth ease-in-out
 	const float E = DoorType == ECatDoorType::Hinged ? 1.f - FMath::Pow(1.f - A, 3.f) : FMath::InterpEaseInOut(0.f, 1.f, A, 2.f);
+	const float Prev = Current;
 	Current = FMath::Lerp(Start, Target, E);
-	ApplyPose(Current);
+	if (CatCollision::FixesEnabled())
+	{
+		// The leaf is moved, not swept: a door closing on a cat used to push it into (or through) the wall or the pane.
+		// Stop at the last pose that was clear of every cat it is newly touching instead.
+		const TArray<ACatCharacter*> Before = CatsInLeaf();
+		ApplyPose(Current);
+		for (ACatCharacter* C : CatsInLeaf())
+		{
+			if (!Before.Contains(C))
+			{
+				Current = Prev;
+				ApplyPose(Current);
+				Target = Current;
+				bMoving = false;
+				++NumBlockedByCat;
+				SetAffectsNavigation(true);
+				return;
+			}
+		}
+	}
+	else
+	{
+		ApplyPose(Current);
+	}
 	if (A >= 1.f)
 	{
 		bMoving = false;
 		Current = Target;
-		Leaf->SetCanEverAffectNavigation(true);
+		SetAffectsNavigation(true);
 		if (FMath::IsNearlyZero(Target) && DoorType != ECatDoorType::Sliding)
 		{
 			if (UCatAudioSubsystem* Au = UCatAudioSubsystem::Get(this))

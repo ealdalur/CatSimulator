@@ -15,6 +15,8 @@ class UCatPawSwipeComponent;
 class UCatCombatComponent;
 class UCatSocialComponent;
 class UCatSynthComponent;
+class UCatBodyClearanceComponent;
+class USphereComponent;
 
 UCLASS()
 class CATSIMULATOR_API ACatCharacter : public ACharacter, public ICatInteractable
@@ -56,6 +58,17 @@ public:
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Cat")
 	TObjectPtr<UCatSynthComponent> Voice;
+
+	/** Keeps head, rump and ears out of walls, glass, ceilings and other cats (the capsule only covers the middle). */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Cat")
+	TObjectPtr<UCatBodyClearanceComponent> BodyClearance;
+
+	/** Query-only CatBody spheres over the head and the haunches, placed by BodyClearance, for other cats to bump. */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Cat")
+	TObjectPtr<USphereComponent> HeadBody;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Cat")
+	TObjectPtr<USphereComponent> RumpBody;
 
 	// ---- tuning ---------------------------------------------------------------------------
 	UPROPERTY(EditAnywhere, Category = "Cat|Movement") float TrotSpeed = 280.f;

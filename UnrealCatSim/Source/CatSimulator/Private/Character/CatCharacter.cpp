@@ -1,5 +1,6 @@
 #include "CatCharacter.h"
 #include "CatAnimInstance.h"
+#include "CatBodyClearanceComponent.h"
 #include "CatProfileDataAsset.h"
 #include "CatJumpComponent.h"
 #include "CatPawSwipeComponent.h"
@@ -10,6 +11,7 @@
 #include "Camera/CameraComponent.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/SkeletalMeshComponent.h"
+#include "Components/SphereComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/World.h"
 #include "GameFramework/CharacterMovementComponent.h"
@@ -97,6 +99,26 @@ ACatCharacter::ACatCharacter(const FObjectInitializer& ObjectInitializer)
 	Voice = CreateDefaultSubobject<UCatSynthComponent>(TEXT("Voice"));
 	Voice->SetupAttachment(RootComponent);
 	Voice->SetRelativeLocation(FVector(12.f, 0, 8.f));
+
+	BodyClearance = CreateDefaultSubobject<UCatBodyClearanceComponent>(TEXT("BodyClearance"));
+	auto MakeBody = [this](const TCHAR* Name)
+	{
+		USphereComponent* S = CreateDefaultSubobject<USphereComponent>(Name);
+		S->SetupAttachment(RootComponent);
+		S->InitSphereRadius(6.f);
+		S->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+		S->SetCollisionObjectType(CatCollision::Body);
+		S->SetCollisionResponseToAllChannels(ECR_Ignore);
+		S->SetCollisionResponseToChannel(CatCollision::BodyProbe, ECR_Block);
+		S->SetGenerateOverlapEvents(false);
+		S->SetCanEverAffectNavigation(false);
+		S->SetShouldUpdatePhysicsVolume(false);
+		S->CanCharacterStepUpOn = ECB_No;
+		S->SetHiddenInGame(true);
+		return S;
+	};
+	HeadBody = MakeBody(TEXT("HeadBody"));
+	RumpBody = MakeBody(TEXT("RumpBody"));
 
 	AutoPossessAI = EAutoPossessAI::Disabled;
 }
@@ -222,6 +244,10 @@ void ACatCharacter::FixMeshOrientation()
 	SK->SetRelativeLocationAndRotation(FVector(0.f, 0.f, -Half - MinZ), FRotator(0.f, MeshYawOffset, 0.f));
 	BaseTranslationOffset = SK->GetRelativeLocation();
 	BaseRotationOffset = SK->GetRelativeRotation().Quaternion();
+	if (BodyClearance)
+	{
+		BodyClearance->MeasureBody(M, SK->GetRelativeTransform(), GetDefault<ACatCharacter>()->GetCapsuleComponent()->GetUnscaledCapsuleHalfHeight());
+	}
 }
 
 float ACatCharacter::MeasureForwardAlignment() const
@@ -326,7 +352,13 @@ void ACatCharacter::OnStartCrouch(float HalfHeightAdjust, float ScaledHalfHeight
 void ACatCharacter::OnEndCrouch(float HalfHeightAdjust, float ScaledHalfHeightAdjust)
 {
 	Super::OnEndCrouch(HalfHeightAdjust, ScaledHalfHeightAdjust);
-	GetCapsuleComponent()->SetCapsuleRadius(StandRadius, true);
+	// Widening the capsule straight back to the standing radius was unchecked (the engine tests the stand-up height with
+	// the narrow crouch radius), so a cat that stood up against a pane could be pushed out on its far side. BodyClearance
+	// widens it this frame, once there is room.
+	if (!CatCollision::FixesEnabled())
+	{
+		GetCapsuleComponent()->SetCapsuleRadius(StandRadius, true);
+	}
 	// the centre rose back up: take the compensation out at once so the pivot stays put in the world
 	CameraPivotZ = FMath::Max(0.f, CameraPivotZ - ScaledHalfHeightAdjust);
 	CameraArm->SetRelativeLocation(FVector(0.f, 0.f, CameraPivotZ));

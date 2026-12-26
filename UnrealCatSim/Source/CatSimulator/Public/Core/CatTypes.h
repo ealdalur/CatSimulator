@@ -3,6 +3,7 @@
 
 #include "CoreMinimal.h"
 #include "UObject/Interface.h"
+#include "Engine/EngineTypes.h"
 #include "CatTypes.generated.h"
 
 DECLARE_LOG_CATEGORY_EXTERN(LogCatSim, Log, All);
@@ -62,6 +63,18 @@ namespace CatClips
 	CATSIMULATOR_API ECatClip SignatureDance(ECatId Cat);
 	CATSIMULATOR_API const TCHAR* CatName(ECatId Cat);
 	CATSIMULATOR_API const TCHAR* CatDisplayName(ECatId Cat);
+}
+
+/** Collision channels (Config/DefaultEngine.ini) and the switch for the clipping fixes. */
+namespace CatCollision
+{
+	/** Trace channel answered only by cat body shapes (default Ignore, so volumes and the world never see it). */
+	constexpr ECollisionChannel BodyProbe = ECC_GameTraceChannel1;
+	/** Object type of the query-only head / rump spheres on each cat. */
+	constexpr ECollisionChannel Body = ECC_GameTraceChannel2;
+	/** cat.CollisionFixes (default 1): body clearance, swept mantles, checked stand-up, doors stopping at cats,
+	 *  solid door / prop glass. 0 restores the old behaviour, for before / after comparisons. */
+	CATSIMULATOR_API bool FixesEnabled();
 }
 
 /** High-level behaviour posture that the anim instance maps to clips. */

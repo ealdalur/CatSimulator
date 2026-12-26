@@ -210,6 +210,47 @@ before, and saves a screenshot to `Saved/HitchProbe/`. It also enables `stat dum
   loading screen, and reused. The bursts no longer rebuild their render proxies every frame.
 - **Shaders and pipelines.** No runtime PSO creation is logged (`-LogCmds="LogPSOHitching Verbose"`).
 
+**No clipping.** Unreal sweeps one upright capsule per character. The cat's capsule is 20 cm wide and 26 cm tall,
+but the cat is about 36 cm from nose to haunches, with its ears 8 cm above the capsule. The nose went 12 cm into
+walls and glass, and the ears 4–7 cm into ceilings. Five fixes, all behind `cat.CollisionFixes` (default 1; 0
+restores the old behaviour for comparisons):
+
+- **Body clearance** (`UCatBodyClearanceComponent`). After each move, a head sphere and a rump sphere are swept out
+  from the capsule axis; in the air, a third sphere is swept up to the ear tips. The cat is moved back, swept, by
+  whatever they could not reach. The sizes come from the skeletal mesh. Contacts the capsule would step onto, and
+  walls the cat may still land against, are left alone. A cat is never pushed off a ledge: on a sill it turns
+  along the glass instead. The spheres are also query-only `CatBody` shapes (channel `CatBodyProbe`) that other
+  cats' sweeps hit, so cats no longer sink into each other.
+- **Solid door and prop glass.** The patio slider, the garage side door and the garage door used to let cats walk
+  through closed panes.
+- **Swept mantles.** The pull-up onto a ledge used to move the cat without checking anything between its start
+  and its end.
+- **Checked stand-up.** The engine checks the stand-up height with the narrow crouch radius. The capsule now
+  widens back to the standing radius only where there is room, stepping clear by a swept move first.
+- **Doors stop at cats.** A closing door used to shove the cat up to 48 cm. It now stops at the last pose clear
+  of the cat.
+
+Measured with `-CatCollisionProbe` (with `-NoCatDemo`; `-CatProbeQuit` exits, `-CatProbeKinds=` filters). It
+runs 100 cases twice, with the fixes off and on, from spots it finds itself:
+- glass on foot and by jumping, walls head-on and while turning, and jumps into ceilings;
+- standing up against panes, closing all 16 doors on the cat, and four cat-to-cat bumps.
+
+It logs how far the nose, head, ears, chest and haunches end up past the first surface, and whether the capsule
+crossed the plane. The report goes to `Saved/CollisionProbe/report.json`. Off → on:
+
+| Case | Off | On |
+|---|---|---|
+| Walls head-on (deepest body point) | 12.5 cm | 0.1 cm |
+| Walls while turning | 12.2 cm | 0.7 cm (0 at rest) |
+| Glass on foot | walked through the patio slider | 1.2 cm mean, 0 at rest |
+| Ceilings (ears) | up to 7.1 cm | up to 2.1 cm |
+| Doors closing on the cat | shoved up to 45 cm | all 16 stop at the cat |
+| Cat-to-cat overlap | 14 cm | 0.4 cm |
+
+Jumps at windows still touch the glass for a frame or two on impact (about 10 cm). At rest the overlap is 4 cm on
+average: a cat on a sill that keeps pushing into the window. The gameplay gates (perches, jump links, crawling
+under beds, doors, props, fights) pass the same either way.
+
 **GPU stability.** `r.Lumen.AsyncCompute=0` (`DefaultEngine.ini`, `[SystemSettings]`): Lumen on the async compute
 queue crashed the GPU on an RTX 5080. It costs about 1–1.5% of frame time. `r.RDG.AsyncCompute` keeps its engine
 default (on).
@@ -395,8 +436,9 @@ The gameplay verification (`/verify`) is separate and does not run during the au
     0.1–0.6 EV. The exporter now classifies every material the way the UE build will (`ue_translucent`:
     glass-master routing, or texture alpha left as BLEND). Hero objects go to the glass chunks or the opaque
     chunks by that class, and mixed objects are split face by face. Doors, props and neighbourhood chunks get a
-    separate `<mesh>_gl` glass mesh (`AInteractableDoor::LeafGlass`, `ASwattableProp::GlassPart`; no
-    collision, no opaque shadow).
+    separate `<mesh>_gl` glass mesh (`AInteractableDoor::LeafGlass`, `ASwattableProp::GlassPart`; no opaque
+    shadow). The door glass blocks like the leaf and is part of the navmesh; the prop glass is welded into the
+    prop's body.
   - **Light-path glass.** The blend's windows, frosted panes, shower glass and shelves (14 materials, listed
     by the exporter's `lightpath` step under `light_path_transparent`) switch to a Transparent BSDF
     (≈0.98) for shadow and diffuse rays: sunlight and bounce light cross each face with no Fresnel loss. The

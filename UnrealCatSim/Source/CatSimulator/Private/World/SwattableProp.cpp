@@ -26,7 +26,9 @@ ASwattableProp::ASwattableProp()
 	GlassPart = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("GlassPart"));
 	GlassPart->SetupAttachment(Mesh);
 	GlassPart->SetMobility(EComponentMobility::Movable);
-	GlassPart->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	// solid: welded into the simulated body (static mesh components auto-weld to a simulating parent), so a lid or a
+	// jar no longer lets paws and the floor through its glass
+	GlassPart->SetCollisionProfileName(TEXT("SwattableProp"));
 	GlassPart->SetCanEverAffectNavigation(false);
 	GlassPart->SetGenerateOverlapEvents(false);
 	Mesh->BodyInstance.SetUseCCD(true);
@@ -92,9 +94,19 @@ void ASwattableProp::ApplyPhysicsSettings()
 	Mesh->SetNotifyRigidBodyCollision(true);
 }
 
+void ASwattableProp::ApplyCollisionFixes()
+{
+	const ECollisionEnabled::Type Want = CatCollision::FixesEnabled() && GlassPart->GetStaticMesh() ? ECollisionEnabled::QueryAndPhysics : ECollisionEnabled::NoCollision;
+	if (GlassPart->GetCollisionEnabled() != Want)
+	{
+		GlassPart->SetCollisionEnabled(Want);
+	}
+}
+
 void ASwattableProp::BeginPlay()
 {
 	Super::BeginPlay();
+	ApplyCollisionFixes();
 	if (Category.IsNone())
 	{
 		Category = TEXT("figurine");

@@ -586,7 +586,20 @@ void UCatJumpComponent::UpdateMantle(float Dt)
 	const float Up = FMath::InterpEaseOut(0.f, 1.f, FMath::Clamp(T / 0.6f, 0.f, 1.f), 2.f);
 	const float Fw = FMath::InterpEaseInOut(0.f, 1.f, FMath::Clamp((T - 0.35f) / 0.65f, 0.f, 1.f), 2.f);
 	const FVector P(FMath::Lerp(MantleStart.X, MantleEnd.X, Fw), FMath::Lerp(MantleStart.Y, MantleEnd.Y, Fw), FMath::Lerp(MantleStart.Z, MantleEnd.Z, Up));
-	C->SetActorLocation(P, false, nullptr, ETeleportType::None);
+	if (CatCollision::FixesEnabled())
+	{
+		// Swept: only the end pose was checked for room, and the pull-up path can cross a railing, a sill or a pane.
+		// A blocked step stops at the contact and the next frame carries on from there.
+		C->SetActorLocation(P, true, nullptr, ETeleportType::None);
+		if (T >= 1.f && FVector::DistSquared(C->GetActorLocation(), MantleEnd) > 1.f)
+		{
+			C->SetActorLocation(MantleEnd, true, nullptr, ETeleportType::None);
+		}
+	}
+	else
+	{
+		C->SetActorLocation(P, false, nullptr, ETeleportType::None);
+	}
 	if (T >= 1.f)
 	{
 		bMantling = false;

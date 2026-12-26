@@ -36,6 +36,8 @@ public:
 	bool WasKnockedOff() const { return bKnockedOff; }
 	/** Teleport back to the placed (rest) transform, at rest and asleep, as if never touched. */
 	UFUNCTION(BlueprintCallable, Category = "Prop") void ResetToRest();
+	/** Glass part collision per cat.CollisionFixes: welded into the prop's body (solid) or none (the old behaviour). */
+	void ApplyCollisionFixes();
 	/** Moved off its placed transform (or still moving). */
 	bool IsAwayFromRest() const;
 	int32 NumImpacts = 0;

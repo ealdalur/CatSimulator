@@ -26,7 +26,7 @@ public:
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Door") TObjectPtr<UStaticMeshComponent> Leaf;
 	/** The leaf's glass as a separate all-translucent mesh (ray-tracing instance masks are per mesh: glass merged
-	 *  into the leaf was traced as opaque by Lumen). Moves with the leaf; no collision, no opaque shadow. */
+	 *  into the leaf was traced as opaque by Lumen). Moves with the leaf; solid like the leaf, no opaque shadow. */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Door") TObjectPtr<UStaticMeshComponent> LeafGlass;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Door") FName DoorId;
@@ -55,6 +55,12 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Door") bool IsMoving() const { return bMoving; }
 	/** Signed open amount: degrees (hinged/overhead) or 0..1 (sliding). */
 	float GetCurrentOpen() const { return Current; }
+	/** Glass collision per cat.CollisionFixes (solid; off restores the old see-through-and-walk-through pane). */
+	void ApplyCollisionFixes();
+	/** Cats whose capsule or body spheres the leaf or its glass overlaps at the current pose. */
+	TArray<ACatCharacter*> CatsInLeaf() const;
+	/** Moves this door stopped short because a cat was in the way (verification). */
+	int32 NumBlockedByCat = 0;
 
 	// ICatInteractable
 	virtual int32 GetSwipePriority() const override { return 1; }
@@ -71,6 +77,7 @@ protected:
 private:
 	void ApplyPose(float Value);
 	void StartMove(float NewTarget);
+	void SetAffectsNavigation(bool bAffects);
 
 	FTransform ClosedTransform;
 	float Current = 0.f;
