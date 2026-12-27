@@ -575,9 +575,25 @@ void UCatCollisionProbe::BuildCases()
 			Cases.Add(C);
 		}
 	}
+	// every door, or every Nth by id (-CatProbeDoorStride=N): the neighbourhood rigs add ~500 doors
+	TArray<AInteractableDoor*> Doors;
 	for (TActorIterator<AInteractableDoor> It(W); It; ++It)
 	{
-		AInteractableDoor* D = *It;
+		Doors.Add(*It);
+	}
+	Doors.Sort([](const AInteractableDoor& A, const AInteractableDoor& B) { return A.DoorId.LexicalLess(B.DoorId); });
+	int32 Stride = 1;
+	FParse::Value(FCommandLine::Get(), TEXT("CatProbeDoorStride="), Stride);
+	Stride = FMath::Max(1, Stride);
+	for (int32 I = Doors.Num() - 1; I >= 0; --I)
+	{
+		if (I % Stride != 0)
+		{
+			Doors.RemoveAt(I);
+		}
+	}
+	for (AInteractableDoor* D : Doors)
+	{
 		const bool bOverhead = D->DoorType == ECatDoorType::Overhead;
 		FCase C;
 		C.Kind = TEXT("door_close");
@@ -641,6 +657,84 @@ void UCatCollisionProbe::BuildCases()
 		};
 		Cases.Add(C);
 	}
+	for (AInteractableDoor* D : Doors)
+	{
+		// walk through the fully open doorway, from the side the leaf swings away from (fixes on only)
+		const bool bOverhead = D->DoorType == ECatDoorType::Overhead;
+		const float OpenTime = bOverhead ? 4.f : (D->DoorType == ECatDoorType::Sliding ? 1.1f : 1.3f);
+		FCase C;
+		C.Kind = TEXT("door_pass");
+		C.Name = D->DoorId.ToString();
+		C.Door = D;
+		C.bDeferMeasure = true;
+		C.bPlane = true;
+		C.Duration = OpenTime + 3.5f;
+		struct FState { FVector Spot; FVector Dir; bool bPlaced = false; };
+		TSharedPtr<FState> S = MakeShared<FState>();
+		TWeakObjectPtr<AInteractableDoor> WD(D);
+		C.Setup = [this, W, WD, S]()
+		{
+			*S = FState();
+			if (Mode == 0 || !WD.IsValid())
+			{
+				return false;
+			}
+			WD->ResetToInitial();
+			if (FMath::Abs(WD->GetCurrentOpen()) > 0.5f)
+			{
+				return false;
+			}
+			FBox B = WD->Leaf->Bounds.GetBox();
+			if (WD->LeafGlass->GetStaticMesh())
+			{
+				B += WD->LeafGlass->Bounds.GetBox();
+			}
+			// the leaf is modelled along its local X, thin along local Y (exporter door frame)
+			const FVector Across = FRotator(0.f, WD->ClosedYaw, 0.f).RotateVector(FVector(0.f, 1.f, 0.f));
+			float Side = -1.f;
+			if (WD->DoorType == ECatDoorType::Hinged && WD->PreferredOpenSign != 0)
+			{
+				// a +yaw swing carries the leaf towards local +Y: start on the other side
+				Side = WD->PreferredOpenSign > 0 ? -1.f : 1.f;
+			}
+			else if (WD->DoorType == ECatDoorType::Overhead)
+			{
+				Side = FVector::DotProduct(WD->OverheadInward, Across) > 0.f ? -1.f : 1.f;
+			}
+			const FVector Mid = B.GetCenter();
+			const FVector From = FVector(Mid.X, Mid.Y, B.Min.Z + 10.f) + Across * Side * 70.f;
+			if (!CatProbe::FloorAt(W, PlayerCat(), From, S->Spot, false))
+			{
+				return false;
+			}
+			S->Dir = -Across * Side;
+			FCase& Me = Cases[Index]; // Setup runs while Index is this case
+			Me.PlanePoint = Mid;
+			Me.PlaneNormal = -S->Dir;
+			Me.PaneBox = B;
+			WD->Open(S->Spot);
+			return true;
+		};
+		C.Drive = [this, WD, S, OpenTime](float T)
+		{
+			if (!WD.IsValid())
+			{
+				return;
+			}
+			if (!S->bPlaced && T >= OpenTime)
+			{
+				S->bPlaced = true;
+				PlaceCat(PlayerCat(), S->Spot, S->Dir.Rotation().Yaw);
+				PlacedAt = PlayerCat()->GetActorLocation();
+				bMeasuring = true;
+			}
+			else if (S->bPlaced)
+			{
+				PlayerCat()->AddMovementInput(S->Dir, 1.f);
+			}
+		};
+		Cases.Add(C);
+	}
 	if (bHasOpenSpot)
 	{
 		struct FApproach { const TCHAR* Name; FVector From; bool bBoth; };
@@ -690,6 +784,13 @@ void UCatCollisionProbe::BuildCases()
 		TArray<FString> Keep;
 		Kinds.ParseIntoArray(Keep, TEXT(","), true);
 		Cases.RemoveAll([&Keep](const FCase& C) { return !Keep.Contains(C.Kind); });
+	}
+	FString Names;
+	if (FParse::Value(FCommandLine::Get(), TEXT("CatProbeNames="), Names, false) && !Names.IsEmpty())
+	{
+		TArray<FString> Keep;
+		Names.ParseIntoArray(Keep, TEXT(","), true);
+		Cases.RemoveAll([&Keep](const FCase& C) { return C.Kind.StartsWith(TEXT("door_")) && !Keep.Contains(C.Name); }); // door cases only
 	}
 	UE_LOG(LogCatSim, Log, TEXT("Collision probe: %d cases per mode"), Cases.Num());
 }
@@ -793,6 +894,10 @@ void UCatCollisionProbe::MeasureFrame()
 			{
 				Cur.MaxPen = Pen;
 				Cur.MaxPenPoint = Pt.Key;
+				const float FeetZ = (float)Centre.Z - P->GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
+				Cur.MaxPenWhat = FString::Printf(TEXT("%s / %s, %.0f cm up, at (%.0f %.0f %.0f)"),
+					H.GetActor() ? *H.GetActor()->GetName() : TEXT("-"), H.GetComponent() ? *H.GetComponent()->GetName() : TEXT("-"),
+					(float)H.ImpactPoint.Z - FeetZ, H.ImpactPoint.X, H.ImpactPoint.Y, H.ImpactPoint.Z);
 			}
 		}
 		if (C.bPlane)
@@ -873,6 +978,10 @@ void UCatCollisionProbe::EndCase()
 			Cur.EndState += TEXT(" | ") + State(OtherCat());
 		}
 	}
+	if (Cur.MaxPen > 5.f)
+	{
+		Cur.EndState += TEXT(" | deepest in ") + Cur.MaxPenWhat;
+	}
 	UE_LOG(LogCatSim, Log, TEXT("Collision probe: [fixes %d] %-13s %-44s pen %5.1f (%-5s) end %5.1f plane %5.1f end %5.1f cross %5.1f cats %5.1f shove %5.1f door %5.1f blocked %d | pushes %d holds %d turns %d | %s"),
 		Mode, *Cur.Kind, *Cur.Name, Cur.MaxPen, *Cur.MaxPenPoint, Cur.EndPen, Cur.MaxPlanePen, Cur.EndPlanePen, Cur.MaxCross, Cur.MaxCatDepth, Cur.Shove, Cur.DoorOpenAtEnd, Cur.BlockedByCat,
 		Cur.Pushes, Cur.LedgeHolds, Cur.Turns, *Cur.EndState);
@@ -893,8 +1002,8 @@ void UCatCollisionProbe::WriteReport()
 	for (int32 I = 0; I < Results.Num(); ++I)
 	{
 		const FResult& R = Results[I];
-		J += FString::Printf(TEXT("    {\"kind\": \"%s\", \"name\": \"%s\", \"fixes\": %d, \"skipped\": %s, \"pen_cm\": %.1f, \"pen_point\": \"%s\", \"plane_pen_cm\": %.1f, \"cross_cm\": %.1f, \"cat_depth_cm\": %.1f, \"shove_cm\": %.1f, \"door_open_at_end\": %.2f, \"blocked\": %d, \"end_pen_cm\": %.1f, \"end_plane_pen_cm\": %.1f, \"pushes\": %d, \"ledge_holds\": %d, \"turns\": %d, \"end_state\": \"%s\"}%s\n"),
-			*R.Kind, *Esc(R.Name), R.Mode, R.bSkipped ? TEXT("true") : TEXT("false"), R.MaxPen, *R.MaxPenPoint, R.MaxPlanePen, R.MaxCross, R.MaxCatDepth, R.Shove, R.DoorOpenAtEnd, R.BlockedByCat,
+		J += FString::Printf(TEXT("    {\"kind\": \"%s\", \"name\": \"%s\", \"fixes\": %d, \"skipped\": %s, \"pen_cm\": %.1f, \"pen_point\": \"%s\", \"pen_in\": \"%s\", \"plane_pen_cm\": %.1f, \"cross_cm\": %.1f, \"cat_depth_cm\": %.1f, \"shove_cm\": %.1f, \"door_open_at_end\": %.2f, \"blocked\": %d, \"end_pen_cm\": %.1f, \"end_plane_pen_cm\": %.1f, \"pushes\": %d, \"ledge_holds\": %d, \"turns\": %d, \"end_state\": \"%s\"}%s\n"),
+			*R.Kind, *Esc(R.Name), R.Mode, R.bSkipped ? TEXT("true") : TEXT("false"), R.MaxPen, *R.MaxPenPoint, *Esc(R.MaxPenWhat), R.MaxPlanePen, R.MaxCross, R.MaxCatDepth, R.Shove, R.DoorOpenAtEnd, R.BlockedByCat,
 			R.EndPen, R.EndPlanePen, R.Pushes, R.LedgeHolds, R.Turns, *Esc(R.EndState),
 			I + 1 < Results.Num() ? TEXT(",") : TEXT(""));
 	}
@@ -909,7 +1018,7 @@ void UCatCollisionProbe::WriteReport()
 		J += FString::Printf(TEXT("    \"%s\": {"), *Kinds[K]);
 		for (int32 M = 0; M < 2; ++M)
 		{
-			int32 N = 0, Crossed = 0, Over5 = 0, EndOver5 = 0;
+			int32 N = 0, Crossed = 0, Passed = 0, Over5 = 0, EndOver5 = 0;
 			float PenSum = 0.f, PenMax = 0.f, PlaneMax = 0.f, PlaneSum = 0.f, CatMax = 0.f, ShoveMax = 0.f, EndSum = 0.f;
 			for (const FResult& R : Results)
 			{
@@ -925,15 +1034,16 @@ void UCatCollisionProbe::WriteReport()
 				CatMax = FMath::Max(CatMax, R.MaxCatDepth);
 				ShoveMax = FMath::Max(ShoveMax, R.Shove);
 				Crossed += R.MaxCross > 2.f ? 1 : 0;
+				Passed += R.MaxCross > 40.f ? 1 : 0;
 				Over5 += FMath::Max(R.MaxPen, R.MaxPlanePen) > 5.f ? 1 : 0;
 				const float End = FMath::Max(R.EndPen, R.EndPlanePen);
 				EndSum += End;
 				EndOver5 += End > 5.f ? 1 : 0;
 			}
-			J += FString::Printf(TEXT("\"%s\": {\"n\": %d, \"pen_mean\": %.1f, \"pen_max\": %.1f, \"plane_pen_mean\": %.1f, \"plane_pen_max\": %.1f, \"cases_over_5cm\": %d, \"end_pen_mean\": %.1f, \"end_cases_over_5cm\": %d, \"crossed\": %d, \"cat_depth_max\": %.1f, \"shove_max\": %.1f}%s"),
-				M == 0 ? TEXT("fixes_off") : TEXT("fixes_on"), N, N ? PenSum / N : 0.f, PenMax, N ? PlaneSum / N : 0.f, PlaneMax, Over5, N ? EndSum / N : 0.f, EndOver5, Crossed, CatMax, ShoveMax, M == 0 ? TEXT(", ") : TEXT(""));
-			UE_LOG(LogCatSim, Log, TEXT("Collision probe: SUMMARY %-13s fixes %d  n %2d  pen mean %5.1f max %5.1f  plane mean %5.1f max %5.1f  >5cm %2d  at end: mean %5.1f >5cm %2d  crossed %2d  cats %5.1f  shove %5.1f"),
-				*Kinds[K], M, N, N ? PenSum / N : 0.f, PenMax, N ? PlaneSum / N : 0.f, PlaneMax, Over5, N ? EndSum / N : 0.f, EndOver5, Crossed, CatMax, ShoveMax);
+			J += FString::Printf(TEXT("\"%s\": {\"n\": %d, \"pen_mean\": %.1f, \"pen_max\": %.1f, \"plane_pen_mean\": %.1f, \"plane_pen_max\": %.1f, \"cases_over_5cm\": %d, \"end_pen_mean\": %.1f, \"end_cases_over_5cm\": %d, \"crossed\": %d, \"passed_40cm\": %d, \"cat_depth_max\": %.1f, \"shove_max\": %.1f}%s"),
+				M == 0 ? TEXT("fixes_off") : TEXT("fixes_on"), N, N ? PenSum / N : 0.f, PenMax, N ? PlaneSum / N : 0.f, PlaneMax, Over5, N ? EndSum / N : 0.f, EndOver5, Crossed, Passed, CatMax, ShoveMax, M == 0 ? TEXT(", ") : TEXT(""));
+			UE_LOG(LogCatSim, Log, TEXT("Collision probe: SUMMARY %-13s fixes %d  n %2d  pen mean %5.1f max %5.1f  plane mean %5.1f max %5.1f  >5cm %2d  at end: mean %5.1f >5cm %2d  crossed %2d  passed %3d  cats %5.1f  shove %5.1f"),
+				*Kinds[K], M, N, N ? PenSum / N : 0.f, PenMax, N ? PlaneSum / N : 0.f, PlaneMax, Over5, N ? EndSum / N : 0.f, EndOver5, Crossed, Passed, CatMax, ShoveMax);
 		}
 		J += K + 1 < Kinds.Num() ? TEXT("},\n") : TEXT("}\n");
 	}

@@ -13,7 +13,8 @@ Outputs (all relative to --out):
     Sky/environment_sky_visible.exr/.hdr  the camera-visible sky backdrop (gradient + clouds)
     Hero/hero_<zone>.glb               merged static architecture/furniture per zone (world-space, origin = world 0)
     Hero/hero_glass.glb                every hero glass / water surface
-    Doors/doors_hero.glb               every movable door leaf, pivot at hinge / track origin
+    Doors/doors_hero.glb               the hero house's movable door leaves, pivot at hinge / track origin
+    Doors/doors_rigs.glb               every door rig's leaf (Empty with `cat_door`), in its rig frame; identical leaves shared
     Props/props_<zone>.glb             swattable rigid props, each centred on its own bounding-box centre
     Instances/nb_chunks_*.glb          merged unique neighbourhood geometry (world-space)
     Instances/nb_instanced.glb         de-duplicated shared meshes (local space) -> ISM
@@ -2275,11 +2276,113 @@ def export_doors(geo):
                              inward_dir_ue=b2ue_dir((0, 1, 0)), initial_open_b=0.0, parts=len(parts),
                              width_cm=round((mx.x - mn.x) * 100, 2), height_cm=round((d["pivot_z"] - mn.z) * 100, 2)))
 
+    rig_objs = export_rig_doors(geo, used, manifest)
+
     if "doors" in OPT["steps"]:
         export_glb(os.path.join(OUT, "Doors", "doors_hero.glb"), door_objs)
+        export_glb(os.path.join(OUT, "Doors", "doors_rigs.glb"), rig_objs)
         write_json("doors_manifest.json", dict(units="UE cm; yaw degrees about +Z (UE left-handed)", doors=manifest))
     free_objects(door_objs)
+    free_objects(rig_objs)
     return used
+
+
+# Door rigs (tools/blend_requests/neighborhood_doors_prompt.md): an Empty with a `cat_door` custom property whose
+# child meshes are one moving leaf, saved closed. Hinged: origin on the hinge axis at the leaf bottom, +X from hinge to
+# latch, `cat_swing` +1 = opens counter-clockwise seen from above. Sliding: origin at the moving panel's bottom centre,
+# +X = opening direction, `cat_travel_m`. Overhead: origin at the top-edge pivot, +Y into the garage, the door tilts
+# about +X. Read from the data only: no object names are interpreted.
+RIG_TYPES = {"hinged": "HINGED", "sliding": "SLIDING", "overhead": "OVERHEAD"}
+
+
+def door_rigs():
+    return [o for o in SCENE.objects if o.type == "EMPTY" and "cat_door" in o.keys()
+            and zone_of(o) not in (None, "10_Lighting_And_Cameras")]
+
+
+def mesh_key(ob):
+    """Geometry + UV + material identity of a joined temp object (identical door leaves share one UE mesh)."""
+    if ob is None:
+        return None
+    me = ob.data
+    co = [0.0] * (len(me.vertices) * 3)
+    me.vertices.foreach_get("co", co)
+    lv = [0] * len(me.loops)
+    me.loops.foreach_get("vertex_index", lv)
+    lt = [0] * len(me.polygons)
+    me.polygons.foreach_get("loop_total", lt)
+    mi = [0] * len(me.polygons)
+    me.polygons.foreach_get("material_index", mi)
+    uvs = []
+    for layer in me.uv_layers:
+        u = [0.0] * (len(me.loops) * 2)
+        layer.data.foreach_get("uv", u)
+        uvs.append(tuple(round(x, 4) for x in u))
+    return hash((tuple(round(x, 4) for x in co), tuple(lv), tuple(lt), tuple(mi), tuple(uvs),
+                 tuple(m.name if m else "" for m in me.materials)))
+
+
+def export_rig_doors(geo, used, manifest):
+    geo_names = {o.name for o in geo}
+    shared = {}
+    objs = []
+    n_by = defaultdict(int)
+    for r in sorted(door_rigs(), key=lambda o: o.name):
+        kind = RIG_TYPES.get(str(r["cat_door"]).strip().lower())
+        if kind is None:
+            log("  WARN door rig %s: unknown cat_door %r (expected hinged / sliding / overhead)" % (r.name, r["cat_door"]))
+            continue
+        parts = [k for k in r.children_recursive if k.name in geo_names and k.name not in used]
+        if not parts:
+            log("  WARN door rig %s has no exportable child meshes" % r.name)
+            continue
+        loc, rot, scl = r.matrix_world.decompose()
+        x_ax = rot @ Vector((1, 0, 0))
+        if any(abs(s - 1.0) > 1e-3 for s in scl) or abs(x_ax.z) > 0.02 or (rot @ Vector((0, 0, 1))).z < 0.999:
+            log("  WARN door rig %s is scaled or not level (scale %s); using its yaw only" % (r.name, tuple(round(s, 3) for s in scl)))
+        yaw = yaw_deg(x_ax)
+        frame = Matrix.Translation(loc) @ Matrix.Rotation(math.radians(yaw), 4, "Z")
+        to_local = frame.inverted()
+        did = re.sub(r"[^A-Za-z0-9_]", "_", re.sub(r"_Rig$", "", r.name))
+        ob, gl = build_split(f"DR_{did}", [(p, to_local @ p.matrix_world) for p in parts])
+        used.update(p.name for p in parts)
+        if ob is None:
+            log("  WARN door rig %s: child meshes evaluate to no geometry" % r.name)
+            continue
+        xs = [v.co.x for v in ob.data.vertices] + ([v.co.x for v in gl.data.vertices] if gl else [])
+        zs = [v.co.z for v in ob.data.vertices] + ([v.co.z for v in gl.data.vertices] if gl else [])
+        key = (mesh_key(ob), mesh_key(gl))
+        if key in shared:
+            mesh, glass = shared[key]
+            free_objects([o for o in (ob, gl) if o is not None])
+        else:
+            mesh, glass = ob.name, (gl.name if gl else None)
+            shared[key] = (mesh, glass)
+            objs += [o for o in (ob, gl) if o is not None]
+        x_world = (math.cos(math.radians(yaw)), math.sin(math.radians(yaw)), 0.0)
+        y_world = (-x_world[1], x_world[0], 0.0)
+        d = dict(id=did, type=kind, mesh=mesh, glass_mesh=glass, label=str(r.get("cat_label") or did.replace("_", " ")),
+                 source="rig", rig=r.name, zone=zone_of(r), pivot_b=[round(x, 4) for x in loc], pivot_ue=b2ue_pos(loc),
+                 closed_yaw_b=round(yaw, 3), closed_yaw_ue=round(yaw_b2ue(yaw), 3), initial_open_b=0.0, initial_open_ue=0.0,
+                 width_cm=round((max(xs) - min(xs)) * 100, 2), height_cm=round((max(zs) - min(zs)) * 100, 2), parts=len(parts))
+        if kind == "HINGED":
+            swing = int(r.get("cat_swing", 0))
+            if swing not in (1, -1):
+                log("  WARN door rig %s: cat_swing %r is not +1/-1; the door opens away from the cat" % (r.name, r.get("cat_swing")))
+                swing = 0
+            d.update(open_angle_max=float(r.get("cat_open_deg", 85.0)), preferred_open_sign_ue=-swing)
+        elif kind == "SLIDING":
+            travel = float(r.get("cat_travel_m", 0.0))
+            if travel <= 0:
+                log("  WARN door rig %s: cat_travel_m missing; the slider cannot open" % r.name)
+            d.update(slide_dir_ue=b2ue_dir(x_world), travel_cm=round(travel * 100, 2))
+        else:
+            d.update(open_angle_max=float(r.get("cat_open_deg", 88.0)), inward_dir_ue=b2ue_dir(y_world))
+        manifest.append(d)
+        n_by[kind] += 1
+    if n_by:
+        log("  door rigs: %s; %d unique leaf meshes" % (dict(n_by), len(shared)))
+    return objs
 
 
 # ----------------------------------------------------------------------------------------------
@@ -2606,9 +2709,10 @@ def is_body_paint(name):
     return re.search(r"car\s*paint", base, re.I) is not None
 
 
-def export_instances(geo, vehicle_instances, template_instances):
+def export_instances(geo, vehicle_instances, template_instances, excluded=frozenset()):
     # Disable bevel modifiers on neighbourhood objects (in memory) to keep the BVH lean
-    nb = [o for o in geo if obj_zone(o) == NEIGHBOR_COLLECTION and not BLADES_RE.search(o.name)]
+    # (door-rig leaves are exported as doors, not baked into the chunks)
+    nb = [o for o in geo if obj_zone(o) == NEIGHBOR_COLLECTION and not BLADES_RE.search(o.name) and o.name not in excluded]
     for o in nb:
         for m in o.modifiers:
             if m.type == "BEVEL":
@@ -3114,7 +3218,7 @@ def main():
             hero_layout, shell_bbox = d["hero_static"], d["shell_bbox"]
     nb_chunks, ism, vehm = [], [], []
     if "instances" in OPT["steps"]:
-        nb_chunks, ism, vehm = export_instances(geo, veh, tpl)
+        nb_chunks, ism, vehm = export_instances(geo, veh, tpl, excluded)
         with open(os.path.join(OUT, "Manifests", "_instances.json"), "w") as f:
             json.dump(dict(nb_chunks=nb_chunks, ism=ism, veh=vehm), f)
     else:

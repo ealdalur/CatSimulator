@@ -449,6 +449,11 @@ def strip_prefix(name):
     return name
 
 
+# hero doors (exporter lists) and door rigs (Empties with `cat_door` in the .blend)
+DOOR_RIGS = "/Game/World/DoorRigs"
+DOOR_FOLDERS = ["/Game/World/Doors", DOOR_RIGS]
+
+
 def mesh_map(folder):
     # only the static meshes are loaded (found in the asset registry): loading the whole folder to filter by class
     # also pulled every imported texture and material of the GLB into memory
@@ -1093,11 +1098,17 @@ def build_world(M):
     # ---- doors / props
     if unit("doors"):
         ensure_import(os.path.join(RAW, "Doors", "doors_hero.glb"), "/Game/World/Doors", "static")
-        for _, sm in each_mesh("doors", "/Game/World/Doors"):
-            remap_mesh_materials(sm, M)
-            set_lumen_cards(sm)
-        sm = None
-        release_meshes("/Game/World/Doors")
+        rigs_glb = os.path.join(RAW, "Doors", "doors_rigs.glb")
+        if os.path.exists(rigs_glb):
+            # door rigs read from the .blend data (neighbourhood doors, gates, sliders, garage doors); their own folder,
+            # because ensure_import imports one GLB per destination
+            ensure_import(rigs_glb, DOOR_RIGS, "static")
+        for folder in DOOR_FOLDERS:
+            for _, sm in each_mesh("doors", folder):
+                remap_mesh_materials(sm, M)
+                set_lumen_cards(sm)
+            sm = None
+            release_meshes(folder)
         unit_done("doors")
     props = load_manifest("props_manifest.json")["props"]
     prop_names = set(p["mesh"] for p in props)
@@ -1197,6 +1208,9 @@ def build_world(M):
     chunk_folders = ["/Game/World/NeighborhoodInstances/Chunks/%02d" % i for i in range(nb_chunk_files())]
     check_meshes("neighbourhood", [c["mesh"] for c in inst["nb_chunks"]], mesh_names(chunk_folders), chunk_folders)
     REPORT["alignment"]["chunks_worst_err_uu"] = acc.get("chunks_worst", 0.0)
+    doors = load_manifest("doors_manifest.json")["doors"]
+    door_names = sorted({n for d in doors for n in (d["mesh"], d.get("glass_mesh")) if n})
+    check_meshes("door", door_names, mesh_names(DOOR_FOLDERS), DOOR_FOLDERS)
     save_all()
     mem("world done")
 
@@ -1213,7 +1227,7 @@ def build_collision():
     """A mesh folder per unit (see "passes" above)."""
     acc = STATE["acc"]
     mem("collision start")
-    cas_roots = list(HERO_FOLDERS.values()) + ["/Game/World/Doors", "/Game/World/NeighborhoodInstances"]
+    cas_roots = list(HERO_FOLDERS.values()) + DOOR_FOLDERS + ["/Game/World/NeighborhoodInstances"]
     for folder in [f for root in cas_roots for f in mesh_folders(root)]:
         u = "collision:" + folder
         if not unit(u):
@@ -1374,7 +1388,9 @@ def build_level(M):
     REPORT["counts"]["ism_instances"] = n_inst
 
     # ---- doors
-    door_meshes = mesh_map("/Game/World/Doors")
+    door_meshes = {}
+    for folder in DOOR_FOLDERS:
+        door_meshes.update(mesh_map(folder))
     n_doors = 0
     for d in load_manifest("doors_manifest.json")["doors"]:
         sm = door_meshes.get(d["mesh"])

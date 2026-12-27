@@ -54,6 +54,7 @@ private:
 		bool bSkipped = false;
 		float MaxPen = 0.f;       // body point past the first surface seen from the capsule centre (cm)
 		FString MaxPenPoint;
+		FString MaxPenWhat;       // what that point was inside: actor / component, and how high above the feet
 		float MaxPlanePen = 0.f;  // body point past the case's surface plane, collision or not (door glass had none)
 		float MaxCross = 0.f;     // capsule centre past the plane (cm)
 		float MaxCatDepth = 0.f;  // body overlap with the other cat (cm)

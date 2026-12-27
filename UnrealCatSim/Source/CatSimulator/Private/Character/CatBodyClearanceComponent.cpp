@@ -9,6 +9,7 @@
 #include "Engine/SkeletalMesh.h"
 #include "Engine/World.h"
 #include "GameFramework/CharacterMovementComponent.h"
+#include "HAL/IConsoleManager.h"
 #include "ReferenceSkeleton.h"
 
 namespace CatBody
@@ -20,6 +21,11 @@ namespace CatBody
 	constexpr float EarMarginMax = 9.f;    // ear tips above the capsule top at most (crouched capsule)
 	constexpr float TurnRate = 900.f;      // deg/s, faster than the movement component turns the cat back (720)
 }
+
+static TAutoConsoleVariable<int32> CVarCatStepHeadroom(
+	TEXT("cat.StepHeadroom"), 1,
+	TEXT("1: a low edge in front of the nose counts as a step only if a standing cat has headroom on top of it (an armchair's ")
+	TEXT("front rail under the seat is a wall). 0: every edge below step height is a step (for comparisons)."));
 
 UCatBodyClearanceComponent::UCatBodyClearanceComponent()
 {
@@ -171,9 +177,27 @@ bool UCatBodyClearanceComponent::IsTallObstacle(const FHitResult& Hit, const FVe
 	FCollisionQueryParams Q(SCENE_QUERY_STAT(CatBodyTall), false, C);
 	FCollisionResponseParams R;
 	WorldQuery(Q, R);
+	const ECollisionChannel Ch = C->GetCapsuleComponent()->GetCollisionObjectType();
 	const FVector From(Axis.X, Axis.Y, Z);
 	const FVector To = FVector(Hit.ImpactPoint.X, Hit.ImpactPoint.Y, Z) + Dir * 4.f;
-	return GetWorld()->LineTraceTestByChannel(From, To, C->GetCapsuleComponent()->GetCollisionObjectType(), Q, R);
+	if (GetWorld()->LineTraceTestByChannel(From, To, Ch, Q, R))
+	{
+		return true;
+	}
+	if (Move->IsFalling() || CVarCatStepHeadroom.GetValueOnGameThread() == 0)
+	{
+		return false;
+	}
+	// A low edge is a step only if a standing cat has headroom on top of it: a stair tread has, an armchair's front rail
+	// under its seat has not (the capsule stops at the seat and the nose stays in the rail).
+	const FVector Over = FVector(Hit.ImpactPoint.X, Hit.ImpactPoint.Y, Z) + Dir * 2.f;
+	FHitResult Top;
+	if (!GetWorld()->LineTraceSingleByChannel(Top, Over, FVector(Over.X, Over.Y, BottomZ - 1.f), Ch, Q, R) || Top.bStartPenetrating)
+	{
+		return false; // nothing to stand on there: leave it to the capsule
+	}
+	const FVector Up = Top.ImpactPoint + FVector(0.f, 0.f, 1.f);
+	return GetWorld()->LineTraceTestByChannel(Up, Up + FVector(0.f, 0.f, 2.f * Half), Ch, Q, R);
 }
 
 bool UCatBodyClearanceComponent::HasFloorUnder(const FVector& Centre, float Below) const

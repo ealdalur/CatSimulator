@@ -82,6 +82,16 @@ directly to it. Nested shader mixes and colour chains are reduced or baked first
 written, a material whose image base colour went missing is logged as a `WARN` line. The build then
 reports a non-zero export warning count instead of producing untextured meshes without a message.
 
+**Door rigs.** Every neighbourhood door, gate, patio slider and garage door is a door rig in the `.blend`: an Empty
+with a `cat_door` custom property (`hinged`, `sliding` or `overhead`) whose child meshes are the moving leaf, saved
+closed. The Empty's origin and axes are the pivot and the door frame; `cat_swing`, `cat_open_deg`, `cat_travel_m`,
+`cat_label` and `cat_pair` give the rest. The full convention is in `tools/blend_requests/neighborhood_doors_prompt.md`.
+The exporter reads only this data, never object names. It writes the leaves to `Doors/doors_rigs.glb`, with
+identical leaves sharing one mesh (503 rigs, 335 meshes). It also leaves them out of the merged neighbourhood
+chunks, so no static copy stays behind an open door. The world builder imports them to `/Game/World/DoorRigs`,
+with the same exact collision and the same `AInteractableDoor` as the hero doors. The hero house's 25 doors still
+come from the exporter's own lists.
+
 ### Coordinate contract
 
 Blender uses metres, right-handed, Z-up. UE uses centimetres, left-handed, Z-up. The conversion is
@@ -234,6 +244,26 @@ Measured with `-CatCollisionProbe` (with `-NoCatDemo`; `-CatProbeQuit` exits, `-
 runs 100 cases twice, with the fixes off and on, from spots it finds itself:
 - glass on foot and by jumping, walls head-on and while turning, and jumps into ceilings;
 - standing up against panes, closing all 16 doors on the cat, and four cat-to-cat bumps.
+
+`door_pass` (fixes on only) opens each door fully and walks the cat through it from the side the leaf swings away
+from; it counts the doors the cat got at least 40 cm past. `-CatProbeDoorStride=N` keeps every Nth door by id, since
+the door rigs add about 500 doors; `-CatProbeNames=a,b` keeps only the named doors. For the deepest body point the
+report also gives what it was inside (`pen_in`: actor / component, height above the feet, position).
+
+Every third door (176 of 528, about 45 min with both door cases):
+- `door_close`: 172 doors stop at the cat, deepest body point 9.8 cm (the hero garage side door), 0 at rest.
+  Four never start closed: three hero doors that open at the start, and `NRight_FrontDoor`, where a shrub leaves
+  no floor 70 cm out.
+- `door_pass`: 170 of 172 let the cat through: all 28 garage doors, 116 of 117 hinged doors, 26 of 27 sliders. The
+  two that do not are hero doors: the garage side door (the cat holds at an edge 18 cm up outside it) and the
+  master closet's B1 slider (the test puts the cat inside the other closet panel).
+
+**Steps need headroom.** The body used to treat anything under step height (25 cm) in front of the nose as a step
+the capsule climbs. The neighbourhood's accent armchair (165 of them) has a front rail about 19 cm up under its
+seat: the capsule stopped at the seat and the nose stayed 12.8 cm inside the rail. A low edge is now a step only
+if a standing cat has headroom on top of it. Stair treads still are (cats still climb to the neighbours' upper
+floors); the armchair is a wall. `cat.StepHeadroom 0` restores the old test for comparisons; the wall, glass,
+ceiling, stand-up and cat cases measure the same either way.
 
 It logs how far the nose, head, ears, chest and haunches end up past the first surface, and whether the capsule
 crossed the plane. The report goes to `Saved/CollisionProbe/report.json`. Off → on:
