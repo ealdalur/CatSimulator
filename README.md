@@ -90,7 +90,9 @@ The exporter reads only this data, never object names. It writes the leaves to `
 identical leaves sharing one mesh (503 rigs, 335 meshes). It also leaves them out of the merged neighbourhood
 chunks, so no static copy stays behind an open door. The world builder imports them to `/Game/World/DoorRigs`,
 with the same exact collision and the same `AInteractableDoor` as the hero doors. The hero house's 25 doors still
-come from the exporter's own lists.
+come from the exporter's own lists. Every door type is closed at its `ClosedYaw`. Garage doors and sliders used
+to keep the yaw-0 pose of the construction pass that runs at spawn, before the builder sets their type and yaw.
+That turned the garage doors and sliders 90 degrees on every street that does not run along X.
 
 ### Coordinate contract
 
@@ -408,6 +410,10 @@ The gameplay verification (`/verify`) is separate and does not run during the au
     `Manifests/_translucent_materials.json`. The world builder then picks the glass master from those
     optics, not from the name. Coloured glass gets its own `TransmittanceColor`.
   - Texture alpha that is opaque everywhere exports as OPAQUE, and binary cut-outs export as MASK.
+  - The Principled master's `dot(Tex, Mask)` inputs take the texture's and the mask's A outputs separately. A
+    texture sample's or vector parameter's default output is RGB only, so a cut-out read from the alpha channel
+    used to come out as opacity 0. 25 materials vanished this way: the kid bedroom figurines' faces, bodies and
+    clothes (only their hair showed), the griddle and water heater logos, and a pickup's perforated leather.
   - The same manifest lists every plainly opaque Principled material under `opaque`. Name rules never turn
     those into glass. For example, `Bulb_Pract_Frosted` is a white diffuse shade in Cycles.
 - **Fabric sheen.** A Cycles furnace test of Principled sheen (weight 1, roughness 0.5) gives a directional

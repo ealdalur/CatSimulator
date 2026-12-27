@@ -135,6 +135,29 @@ namespace
 		return E;
 	}
 
+	/** A Custom node input wired to a named output of its expression ("A" of a texture sample or vector parameter:
+	 *  output 0 of those is RGB only, so a float4 dot product on it never sees the alpha channel). */
+	void WireOutput(UMaterialExpressionCustom* E, int32 Input, const TCHAR* OutputName)
+	{
+		FExpressionInput& In = E->Inputs[Input].Input;
+		const TArray<FExpressionOutput>& Outs = In.Expression->GetOutputs();
+		const int32 Idx = Outs.IndexOfByPredicate([OutputName](const FExpressionOutput& O) { return O.OutputName == FName(OutputName); });
+		check(Idx != INDEX_NONE);
+		In.Connect(Idx, In.Expression);
+	}
+
+	/** F * dot(T, K) over all four channels: the RGB outputs of the texture and the mask, plus their A outputs. */
+	UMaterialExpressionCustom* MaskedDot(UMaterial* M, const TCHAR* Code, UMaterialExpression* Tex, UMaterialExpression* Mask,
+		const TArray<TPair<FName, UMaterialExpression*>>& More, int32 X, int32 Y)
+	{
+		TArray<TPair<FName, UMaterialExpression*>> Inputs = { { TEXT("T"), Tex }, { TEXT("TA"), Tex }, { TEXT("K"), Mask }, { TEXT("KA"), Mask } };
+		Inputs.Append(More);
+		UMaterialExpressionCustom* E = Custom(M, Code, CMOT_Float1, Inputs, X, Y);
+		WireOutput(E, 1, TEXT("A"));
+		WireOutput(E, 3, TEXT("A"));
+		return E;
+	}
+
 	UMaterialExpressionCollectionParameter* MpcParam(UMaterial* M, UMaterialParameterCollection* MPC, FName Name, int32 X, int32 Y)
 	{
 		UMaterialExpressionCollectionParameter* E = NewExpr<UMaterialExpressionCollectionParameter>(M, X, Y);
@@ -190,9 +213,8 @@ namespace
 		Tex->Texture = LinearWhite;
 		Tex->SamplerType = SAMPLERTYPE_LinearColor;
 		// Offset 1 with a negated Mask = 1 - channel (a cut-out whose Transparent BSDF is the Mix's second input)
-		return Custom(M, TEXT("return F * (O + dot(T, K));"), CMOT_Float1, {
-			{ TEXT("T"), Tex },
-			{ TEXT("K"), VectorParam(M, FName(Prefix + TEXT("Mask")), FLinearColor(1.f, 0.f, 0.f, 0.f), X - 420, Y + 100) },
+		return MaskedDot(M, TEXT("return F * (O + dot(T, K) + TA * KA);"), Tex,
+			VectorParam(M, FName(Prefix + TEXT("Mask")), FLinearColor(1.f, 0.f, 0.f, 0.f), X - 420, Y + 100), {
 			{ TEXT("O"), ScalarParam(M, FName(Prefix + TEXT("Offset")), 0.f, X - 420, Y + 220) },
 			{ TEXT("F"), ScalarParam(M, FName(Prefix), DefaultV, X - 420, Y + 160) } }, X, Y);
 	}
@@ -216,9 +238,8 @@ namespace
 		RoughTex->Texture = LoadObject<UTexture2D>(nullptr, TEXT("/Engine/EngineMaterials/BaseFlattenLinearColor.BaseFlattenLinearColor"));
 		RoughTex->SamplerType = SAMPLERTYPE_LinearColor;
 		// channel from RoughnessMask (materials.json binding); the default G is the glTF metallicRoughness layout
-		UMaterialExpression* RoughMul = Custom(M, TEXT("return F * dot(T, K);"), CMOT_Float1, {
-			{ TEXT("T"), RoughTex }, { TEXT("F"), RoughS },
-			{ TEXT("K"), VectorParam(M, TEXT("RoughnessMask"), FLinearColor(0.f, 1.f, 0.f, 0.f), -1200, 560) } }, -800, 420);
+		UMaterialExpression* RoughMul = MaskedDot(M, TEXT("return F * (dot(T, K) + TA * KA);"), RoughTex,
+			VectorParam(M, TEXT("RoughnessMask"), FLinearColor(0.f, 1.f, 0.f, 0.f), -1200, 560), { { TEXT("F"), RoughS } }, -800, 420);
 		UMaterialExpressionStaticSwitchParameter* UseRough = NewExpr<UMaterialExpressionStaticSwitchParameter>(M, -560, 420);
 		UseRough->ParameterName = TEXT("UseRoughnessTex");
 		UseRough->DefaultValue = false;

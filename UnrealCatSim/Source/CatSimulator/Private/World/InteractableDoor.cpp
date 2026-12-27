@@ -38,10 +38,10 @@ void AInteractableDoor::OnConstruction(const FTransform& Transform)
 {
 	Super::OnConstruction(Transform);
 	ClosedTransform = Transform;
-	if (DoorType == ECatDoorType::Hinged)
-	{
-		ClosedTransform.SetRotation(FRotator(0.f, ClosedYaw, 0.f).Quaternion());
-	}
+	// Every door type is closed at its yaw. The construction script also runs when the actor is spawned, before the
+	// world builder has set DoorType and ClosedYaw: a garage door or slider that kept the pose of that first pass
+	// (a hinged door at yaw 0) faced 90 degrees off on every street that does not run along X.
+	ClosedTransform.SetRotation(FRotator(0.f, ClosedYaw, 0.f).Quaternion());
 	Current = Target = Start = InitialOpen;
 	ApplyPose(Current);
 }
@@ -101,16 +101,13 @@ void AInteractableDoor::BeginPlay()
 	Super::BeginPlay();
 	ApplyCollisionFixes();
 	ClosedTransform = GetActorTransform();
-	if (DoorType == ECatDoorType::Hinged)
-	{
-		ClosedTransform.SetRotation(FRotator(0.f, ClosedYaw, 0.f).Quaternion());
-	}
-	else if (DoorType == ECatDoorType::Sliding)
+	ClosedTransform.SetRotation(FRotator(0.f, ClosedYaw, 0.f).Quaternion());
+	if (DoorType == ECatDoorType::Sliding)
 	{
 		// actor was placed at the closed origin; current pose may be the initial fraction
 		ClosedTransform.SetLocation(GetActorLocation() - SlideDirection.GetSafeNormal() * SlideTravel * InitialOpen);
 	}
-	else
+	else if (DoorType == ECatDoorType::Overhead)
 	{
 		// pick the hinge-rotation sense that swings the bottom edge inward
 		const FVector Bottom = FQuat(FVector::XAxisVector, FMath::DegreesToRadians(30.f)).RotateVector(FVector(0, 0, -1));
@@ -129,7 +126,7 @@ void AInteractableDoor::ApplyPose(float Value)
 		SetActorLocationAndRotation(ClosedTransform.GetLocation(), FRotator(0.f, ClosedYaw + Value, 0.f));
 		break;
 	case ECatDoorType::Sliding:
-		SetActorLocation(ClosedTransform.GetLocation() + SlideDirection.GetSafeNormal() * SlideTravel * Value);
+		SetActorLocationAndRotation(ClosedTransform.GetLocation() + SlideDirection.GetSafeNormal() * SlideTravel * Value, ClosedTransform.GetRotation());
 		break;
 	case ECatDoorType::Overhead:
 	{
