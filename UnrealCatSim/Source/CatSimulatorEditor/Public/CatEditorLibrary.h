@@ -153,4 +153,10 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
 	static int32 SetMaterials(UStaticMesh* Mesh, const TArray<int32>& MaterialIndices, const TArray<UMaterialInterface*>& Materials);
+
+	/** Replaces Mesh's LODs 1.. with LOD 0 of each of Lods (hand-made simpler versions, e.g. the far grass patches),
+	 *  every section drawn with material slot 0, switching at ScreenSizes (one per LOD including LOD 0). Rebuilds
+	 *  the mesh. Returns the LOD count, or -1. (Works in the commandlet, where StaticMeshEditorSubsystem is absent.) */
+	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
+	static int32 SetMeshLods(UStaticMesh* Mesh, const TArray<UStaticMesh*>& Lods, const TArray<float>& ScreenSizes);
 };

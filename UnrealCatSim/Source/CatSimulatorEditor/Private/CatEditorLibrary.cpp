@@ -927,15 +927,18 @@ UMaterial* UCatEditorLibrary::BuildMasterMaterial(ECatMasterMaterial Kind, const
 		M->SetShadingModel(MSM_TwoSidedFoliage);
 		M->TwoSided = true;
 		M->SetUsageByFlag(MATUSAGE_InstancedStaticMeshes, true);
-		// Per-blade colour (UV1.x blade id) from the source's four blade materials, in their face-count proportions
-		// (Lush 33 %, Meadow 26 %, Olive 21 %, Straw 20 %), with a small per-tuft brightness variation.
-		UMaterialExpressionPerInstanceRandom* Rnd = NewExpr<UMaterialExpressionPerInstanceRandom>(M, -1000, -300);
+		M->DitheredLODTransition = true;  // the patches' far versions cross-fade instead of popping
+		// Per-blade colour: UV1.x = (index + 0.5) / 4 of the blade's own source material (the exporter's patches keep
+		// each blade's material), the family's four colours set on its instance. Brightness drifts over a few metres of
+		// world space: a per-instance random made each 25 cm patch a tile of its own (a checkerboard across the lawn).
+		UMaterialExpressionWorldPosition* Rnd = NewExpr<UMaterialExpressionWorldPosition>(M, -1000, -300);
 		UMaterialExpressionTextureCoordinate* BladeUV = NewExpr<UMaterialExpressionTextureCoordinate>(M, -1000, -380);
 		BladeUV->CoordinateIndex = 1;
 		const FString Pick = TEXT(
-			"float r = UV.x;\n"
-			"float3 c = r < 0.33 ? C0.rgb : (r < 0.59 ? C1.rgb : (r < 0.80 ? C2.rgb : C3.rgb));\n"
-			"return c * (0.88 + 0.24 * R);");
+			"int k = (int)floor(saturate(UV.x) * 3.999);\n"
+			"float3 c = k == 0 ? C0.rgb : (k == 1 ? C1.rgb : (k == 2 ? C2.rgb : C3.rgb));\n"
+			"float v = sin(R.x * 0.0041 + sin(R.y * 0.0023)) * sin(R.y * 0.0037 + 1.3 * sin(R.x * 0.0029));\n"
+			"return c * (1.0 + 0.07 * v);");
 		UMaterialExpressionCustom* Base = Custom(M, Pick, CMOT_Float3, {
 			{ TEXT("UV"), BladeUV }, { TEXT("R"), Rnd },
 			{ TEXT("C0"), VectorParam(M, TEXT("ColorLush"), FLinearColor(0.037f, 0.100f, 0.012f), -1000, -220) },
@@ -951,7 +954,8 @@ UMaterial* UCatEditorLibrary::BuildMasterMaterial(ECatMasterMaterial Kind, const
 		UMaterialExpressionObjectPositionWS* OP = NewExpr<UMaterialExpressionObjectPositionWS>(M, -1200, 280);
 		TArray<TPair<FName, UMaterialExpression*>> In = {
 			{ TEXT("WP"), WP }, { TEXT("Pivot"), OP },
-			{ TEXT("Height"), ScalarParam(M, TEXT("TuftHeight"), 12.f, -1200, 360) },
+			{ TEXT("Height"), ScalarParam(M, TEXT("TuftHeight"), 5.f, -1200, 360) },
+			{ TEXT("HS"), MPC ? (UMaterialExpression*)MpcParam(M, MPC, TEXT("GrassHeight"), -1400, 360) : (UMaterialExpression*)Scalar(M, 1.f, -1400, 360) },
 			{ TEXT("T"), MPC ? (UMaterialExpression*)MpcParam(M, MPC, TEXT("WindTime"), -1200, 440) : (UMaterialExpression*)NewExpr<UMaterialExpressionTime>(M, -1200, 440) },
 		};
 		for (int32 I = 0; I < 3; ++I)
@@ -960,21 +964,25 @@ UMaterial* UCatEditorLibrary::BuildMasterMaterial(ECatMasterMaterial Kind, const
 			In.Add({ P, MPC ? (UMaterialExpression*)MpcParam(M, MPC, P, -1200, 520 + I * 80) : (UMaterialExpression*)Color(M, FLinearColor(0, 0, -100000.f), -1200, 520 + I * 80) });
 		}
 		const FString Bend = TEXT(
-			"float h = saturate((WP.z - Pivot.z) / max(Height, 1.0));\n"
+			// TuftHeight: the blades' tall end (p90, cm); HS: cat.grass.Height, scaling every blade up from the patch
+			// base. Sway and paw push are fractions of the scaled height, so short blades move like tall ones.
+			"float rel = WP.z - Pivot.z;\n"
+			"float H = max(Height * HS, 0.5);\n"
+			"float h = saturate(rel * HS / H);\n"
 			"float w = h * h;\n"
-			"float ph = dot(Pivot.xy, float2(0.013, 0.011));\n"
-			"float2 wind = float2(sin(T * 1.7 + ph) + 0.35 * sin(T * 3.9 + ph * 2.3), cos(T * 1.3 + ph * 1.7)) * 1.4;\n"
-			"float3 off = float3(wind * w, 0.0);\n"
+			"float ph = dot(WP.xy, float2(0.013, 0.011));\n"
+			"float2 wind = float2(sin(T * 1.7 + ph) + 0.35 * sin(T * 3.9 + ph * 2.3), cos(T * 1.3 + ph * 1.7)) * 0.12 * H;\n"
+			"float3 off = float3(wind * w, rel * (HS - 1.0));\n"
 			"float4 cs[3] = { CatPos0, CatPos1, CatPos2 };\n"
 			"for (int i = 0; i < 3; ++i)\n"
 			"{\n"
-			"    float2 d = Pivot.xy - cs[i].xy;\n"
+			"    float2 d = WP.xy - cs[i].xy;\n"
 			"    float dist = length(d);\n"
 			"    float r = max(cs[i].w, 1.0);\n"
 			"    float k = saturate(1.0 - dist / r) * step(abs(Pivot.z - cs[i].z), 60.0);\n"
 			"    float2 dir = dist > 0.01 ? d / dist : float2(1.0, 0.0);\n"
-			"    off.xy += dir * k * 9.0 * w;\n"
-			"    off.z -= k * Height * 0.55 * w;\n"
+			"    off.xy += dir * k * 0.8 * H * w;\n"
+			"    off.z -= k * H * 0.55 * w;\n"
 			"}\n"
 			"return off;");
 		Connect(Custom(M, Bend, CMOT_Float3, In, -800, 300), MP_WorldPositionOffset);
@@ -1359,6 +1367,7 @@ UMaterialParameterCollection* UCatEditorLibrary::BuildCatWorldMPC(const FString&
 		MPC->VectorParameters.Add(P);
 	};
 	EnsureScalar(TEXT("WindTime"), 0.f);
+	EnsureScalar(TEXT("GrassHeight"), 1.f);
 	for (int32 I = 0; I < 3; ++I)
 	{
 		EnsureVector(FName(*FString::Printf(TEXT("CatPos%d"), I)), FLinearColor(0, 0, -100000.f, 0.f));
@@ -1907,4 +1916,52 @@ int32 UCatEditorLibrary::SetSkeletalSlotFlags(USkeletalMesh* Mesh, int32 SlotInd
 bool UCatEditorLibrary::SaveAllDirty()
 {
 	return UEditorLoadingAndSavingUtils::SaveDirtyPackages(false, true);
+}
+
+int32 UCatEditorLibrary::SetMeshLods(UStaticMesh* Mesh, const TArray<UStaticMesh*>& Lods, const TArray<float>& ScreenSizes)
+{
+	if (!Mesh || ScreenSizes.Num() != Lods.Num() + 1 || !Mesh->IsMeshDescriptionValid(0))
+	{
+		UE_LOG(LogTemp, Error, TEXT("SetMeshLods: bad arguments for %s"), Mesh ? *Mesh->GetName() : TEXT("null"));
+		return -1;
+	}
+	for (UStaticMesh* L : Lods)
+	{
+		if (!L || L == Mesh || !L->GetMeshDescription(0))
+		{
+			UE_LOG(LogTemp, Error, TEXT("SetMeshLods: %s has an invalid LOD mesh"), *Mesh->GetName());
+			return -1;
+		}
+	}
+	Mesh->Modify();
+	Mesh->SetNumSourceModels(1 + Lods.Num());
+	const FMeshBuildSettings Build = Mesh->GetSourceModel(0).BuildSettings;
+	for (int32 i = 0; i < Lods.Num(); ++i)
+	{
+		const int32 Lod = i + 1;
+		FStaticMeshSourceModel& Src = Mesh->GetSourceModel(Lod);
+		Src.BuildSettings = Build;
+		Src.ReductionSettings = FMeshReductionSettings();
+		Src.ReductionSettings.BaseLODModel = Lod;
+		const FMeshDescription* From = Lods[i]->GetMeshDescription(0);
+		const int32 Sections = From->PolygonGroups().Num();
+		Mesh->CreateMeshDescription(Lod, *From);
+		Mesh->CommitMeshDescription(Lod);
+		// every section of this LOD draws slot 0 (the patch material)
+		for (int32 s = 0; s < Sections; ++s)
+		{
+			FMeshSectionInfo Info = Mesh->GetSectionInfoMap().Get(Lod, s);
+			Info.MaterialIndex = 0;
+			Mesh->GetSectionInfoMap().Set(Lod, s, Info);
+		}
+	}
+	Mesh->SetAutoComputeLODScreenSize(false);
+	for (int32 i = 0; i < ScreenSizes.Num(); ++i)
+	{
+		Mesh->GetSourceModel(i).ScreenSize.Default = ScreenSizes[i];
+	}
+	Mesh->Build();
+	Mesh->PostEditChange();
+	Mesh->MarkPackageDirty();
+	return Mesh->GetNumSourceModels();
 }

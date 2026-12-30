@@ -79,8 +79,7 @@ void ACatGameMode::EnsureWorldActors()
 		P.bDeferConstruction = true;
 		if (ALawnGrassManager* G = W->SpawnActor<ALawnGrassManager>(ALawnGrassManager::StaticClass(), FTransform::Identity, P))
 		{
-			G->TuftMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/World/Grass/SM_GrassTuft.SM_GrassTuft"), nullptr, LOAD_Quiet | LOAD_NoWarn);
-			G->GrassMaterial = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/World/Grass/M_GrassTuft.M_GrassTuft"), nullptr, LOAD_Quiet | LOAD_NoWarn);
+			// no grass families without the world builder's setup: only the paw / wind feed (Regenerate warns)
 			G->CatWorldMPC = LoadObject<UMaterialParameterCollection>(nullptr, TEXT("/Game/World/MPC_CatWorld.MPC_CatWorld"), nullptr, LOAD_Quiet | LOAD_NoWarn);
 			G->FinishSpawning(FTransform::Identity);
 		}

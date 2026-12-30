@@ -37,6 +37,8 @@ struct FCatLawn
 	GENERATED_BODY()
 	UPROPERTY(BlueprintReadOnly) FName Name;
 	UPROPERTY(BlueprintReadOnly) bool bHero = false;
+	/** The grass family (FLawnGrassFamily::Name) whose blades grow on it. */
+	UPROPERTY(BlueprintReadOnly) FName Family;
 	UPROPERTY(BlueprintReadOnly) FBox Bounds = FBox(ForceInit);
 };
 

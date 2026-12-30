@@ -110,6 +110,11 @@ bool UCatWorldData::LoadFromFolder(const FString& Folder, TArray<FCatPerch>& Out
 			FCatLawn X;
 			X.Name = FName(O->GetStringField(TEXT("name")));
 			X.bHero = O->GetBoolField(TEXT("hero"));
+			FString Fam;
+			if (O->TryGetStringField(TEXT("family"), Fam))
+			{
+				X.Family = FName(Fam);
+			}
 			X.Bounds = FBox(Vec(O, TEXT("min_ue")), Vec(O, TEXT("max_ue")));
 			OutLawns.Add(X);
 		}

@@ -1210,18 +1210,39 @@ def build_world(M):
         release_meshes(folder)
         unit_done("vehicles")
     if unit("grass_sky"):
-        ensure_import(os.path.join(RAW, "Instances", "grass_tuft.glb"), "/Game/World/Grass/Import", "static")
+        ensure_import(os.path.join(RAW, "Instances", "grass_patches.glb"), "/Game/World/Grass/Import", "static")
         ensure_import(os.path.join(RAW, "Sky", "environment_sky.exr"), "/Game/World/Sky/Lighting", "sky")
         ensure_import(os.path.join(RAW, "Sky", "environment_sky_visible.exr"), "/Game/World/Sky/Visible", "sky")
-        tuft = [m for k, m in mesh_map("/Game/World/Grass/Import").items() if k in ("GrassTuft", "grass_tuft")]
-        if tuft:
-            b = tuft[0].get_bounding_box()
-            mi = LIB.make_instance_from(None, M["grass"], "/Game/World/Grass/M_GrassTuft")
-            unreal.MaterialEditingLibrary.set_material_instance_scalar_parameter_value(mi, "TuftHeight", max(1.0, b.max.z - b.min.z))
-            unreal.MaterialEditingLibrary.update_material_instance(mi)
-            tuft[0].set_material(0, mi)
-            if not EAL.does_asset_exist("/Game/World/Grass/SM_GrassTuft"):
-                EAL.duplicate_loaded_asset(tuft[0], "/Game/World/Grass/SM_GrassTuft")
+        # one material instance per blade family: its four source blade colours and its blades' height
+        patches = mesh_map("/Game/World/Grass/Import")
+        MEL = unreal.MaterialEditingLibrary
+        for fam in load_manifest("lawns_manifest.json").get("families", []):
+            mi = LIB.make_instance_from(None, M["grass"], "/Game/World/Grass/MI_Grass_%s" % fam["name"])
+            MEL.set_material_instance_scalar_parameter_value(mi, "TuftHeight", max(0.5, fam["height_cm"]["p90"]))
+            cols = (fam["colors"] + fam["colors"][-1:] * 4)[:4]
+            for slot, c in zip(("ColorLush", "ColorMeadow", "ColorOlive", "ColorStraw"), cols):
+                MEL.set_material_instance_vector_parameter_value(mi, slot, unreal.LinearColor(c[0], c[1], c[2], 1.0))
+            MEL.update_material_instance(mi)
+            for n in fam["patches"] + fam["edge_patches"]:
+                sm = patches.get(strip_prefix(n))
+                if sm is None:
+                    error("grass patch %s was not imported (have %s)" % (n, sorted(patches)[:6]))
+                    continue
+                sm.set_material(0, mi)
+                # the far versions (exporter GRASS_LODS) as LOD 1, 2 from their distances: screen size ~ the patch's
+                # bounding radius over the distance (90 deg view)
+                sizes, lods = [1.0], []
+                for lod in fam.get("lods", []):
+                    src = patches.get(strip_prefix(n) + lod["suffix"])
+                    if src is None:
+                        error("grass patch LOD %s%s was not imported" % (n, lod["suffix"]))
+                        break
+                    lods.append(src)
+                    half = 0.5 * (fam["edge_m"] if "Edge" in n else fam["patch_m"])
+                    sizes.append(max(1e-4, half * 1.4142 / lod["from_m"]))
+                if lods and LIB.set_mesh_lods(sm, lods, sizes) != len(lods) + 1:
+                    error("grass patch %s: LODs were not set" % n)
+        patches = sm = None
         # sky dome material instance
         vis = assets_in("/Game/World/Sky/Visible", unreal.TextureCube)
         lit = assets_in("/Game/World/Sky/Lighting", unreal.TextureCube)
@@ -1233,7 +1254,7 @@ def build_world(M):
             unreal.MaterialEditingLibrary.set_material_instance_texture_parameter_value(sky_mi, "SkyCube", vis[0])
         unreal.MaterialEditingLibrary.set_material_instance_scalar_parameter_value(sky_mi, "SkyScale", k)
         unreal.MaterialEditingLibrary.update_material_instance(sky_mi)
-        tuft = vis = lit = mi = sky_mi = None
+        vis = lit = mi = sky_mi = None
         unit_done("grass_sky")
     # ---- what the units found
     check_meshes("house", [e["mesh"] for e in layout["hero_static"]], mesh_names(HERO_FOLDERS.values()), HERO_FOLDERS.values())
@@ -1510,14 +1531,32 @@ def build_level(M):
             setp(a, "profile", prof)
     spawn(unreal.CatNavJumpLinkBuilder, (0, 0, 0), (0, 0, 0), "CatNavJumpLinks", "Gameplay")
     g = spawn(unreal.LawnGrassManager, (0, 0, 0), (0, 0, 0), "LawnGrass", "World")
-    # the imported tuft (re-imported with the GLBs) - the SM_GrassTuft copy is only made once and would go stale
-    tuft_imp = [m for k, m in mesh_map("/Game/World/Grass/Import").items() if k in ("GrassTuft", "grass_tuft")]
-    setp(g, "tuft_mesh", tuft_imp[0] if tuft_imp else mi_by_path("/Game/World/Grass/SM_GrassTuft"))
-    setp(g, "grass_material", mi_by_path("/Game/World/Grass/M_GrassTuft"))
     setp(g, "cat_world_mpc", M["mpc"])
-    # source lawns carry ~4.6k blade faces / m2 (hero) - 24-blade tufts at these densities give ~1.3k / ~340 blades / m2
-    setp(g, "hero_density", 55.0)
-    setp(g, "neighbor_density", 14.0)
+    # the blade families (lawns_manifest.json): patch meshes, their material instance and the lawn surfaces' materials
+    patches = mesh_map("/Game/World/Grass/Import")
+    fams = []
+    for fam in load_manifest("lawns_manifest.json").get("families", []):
+        f = unreal.LawnGrassFamily()
+        f.set_editor_property("name", fam["name"])
+        f.set_editor_property("patches", [patches[strip_prefix(n)] for n in fam["patches"] if strip_prefix(n) in patches])
+        f.set_editor_property("edge_patches", [patches[strip_prefix(n)] for n in fam["edge_patches"] if strip_prefix(n) in patches])
+        f.set_editor_property("material", mi_by_path("/Game/World/Grass/MI_Grass_%s" % fam["name"]))
+        f.set_editor_property("patch_size", 100.0 * fam["patch_m"])
+        surfs = []
+        for sname in fam["surfaces"]:
+            name, desc = material_desc(sname)
+            smi = blender_material(name, desc, M)[0] if desc is not None else None
+            if smi is None:
+                warn("grass family %s: lawn surface material %s has no material instance; its lawns get no grass" % (fam["name"], sname))
+            else:
+                surfs.append(smi)
+        f.set_editor_property("surfaces", surfs)
+        fams.append(f)
+        log("grass family %s: %d + %d patches, %d blades/m2, blades p50 %.1f cm, on %s" % (
+            fam["name"], len(fam["patches"]), len(fam["edge_patches"]), fam["blades_per_m2"], fam["height_cm"]["p50"],
+            ", ".join(fam["surfaces"])))
+    setp(g, "families", fams)
+    patches = None
 
     # ---- sun (spec: FVector(0.8252,-0.1550,-0.5431).Rotation(), 1.15 deg, warm colour, RT shadows)
     sd = lighting["sun"]["ray_dir_ue"]
@@ -1695,6 +1734,15 @@ def build_level(M):
             cps.set_editor_property("override_" + name, True)
             cps.set_editor_property(name, value)
         cc.set_editor_property("post_process_settings", cps)
+
+    # ---- grass: tiled against the placed level now and saved with the map (the game would trace it at start).
+    # Within the navigation bounds + 100 m: the lawn material also covers the whole neighbourhood grade and the
+    # greenbelts, and patches are drawn only within 60 m of the camera.
+    setp(g, "region_center", v3(c))
+    setp(g, "region_extent", v3([ext[0] + 10000.0, ext[1] + 10000.0, 100000.0]))
+    t_g = time.time()
+    g.regenerate()
+    log("grass: %d patches tiled (%.0f s)" % (g.get_num_instances(), time.time() - t_g))
 
     les.save_current_level()
     save_all()

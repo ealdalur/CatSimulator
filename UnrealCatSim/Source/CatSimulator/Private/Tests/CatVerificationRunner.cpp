@@ -15,6 +15,7 @@
 #include "SwattableProp.h"
 #include "EasterEggTrigger.h"
 #include "LawnGrassManager.h"
+#include "DynamicRHI.h"
 #include "Components/HierarchicalInstancedStaticMeshComponent.h"
 #include "RoborockVacuum.h"
 #include "Serialization/JsonReader.h"
@@ -994,8 +995,11 @@ void ACatVerificationRunner::BuildSteps()
 				bShadow = bRT = false;
 				for (TActorIterator<ALawnGrassManager> It(GetWorld()); It; ++It)
 				{
-					bShadow |= It->HeroGrass->CastShadow;
-					bRT |= It->HeroGrass->bVisibleInRayTracing;
+					for (const UHierarchicalInstancedStaticMeshComponent* H : It->PatchComponents)
+					{
+						bShadow |= H && H->CastShadow;
+						bRT |= H && H->bVisibleInRayTracing;
+					}
 				}
 			};
 			bool bShadow = false, bRT = false;
@@ -2663,14 +2667,29 @@ void ACatVerificationRunner::BuildGraphicsAuditSteps()
 				}
 				else if (!GetWorld()->IsPaused())
 				{
+					// GPU time of the settle's second half (the GPU's own frame timer; the first half warms up)
+					const FString GSum = TEXT("gpu_sum_") + Key, GN = TEXT("gpu_n_") + Key;
+					if (RunFrames <= 1.0)
+					{
+						Metrics->SetNumberField(GSum, 0.0);
+						Metrics->SetNumberField(GN, 0.0);
+					}
+					else if (!bPT && RunTime >= 0.5 * GfxLumenSettleSeconds())
+					{
+						Metrics->SetNumberField(GSum, Metrics->GetNumberField(GSum) + FPlatformTime::ToMilliseconds(RHIGetGPUFrameCycles(0)));
+						Metrics->SetNumberField(GN, Metrics->GetNumberField(GN) + 1.0);
+					}
 					if (bPT ? RunFrames >= 3.0 : (RunFrames >= 22.5 * GfxLumenSettleSeconds() && RunTime >= GfxLumenSettleSeconds()))
 					{
 						if (!bPT)
 						{
 							// unpaused Lumen settle = the shot rendered continuously: its mean frame time compares variant cost
 							const double Ms = 1000.0 * RunTime / FMath::Max(1.0, RunFrames);
+							const double Gpu = Metrics->GetNumberField(GSum) / FMath::Max(1.0, Metrics->GetNumberField(GN));
 							Metrics->SetNumberField(TEXT("settle_ms_per_frame_") + Key, Ms);
-							UE_LOG(LogCatVerify, Display, TEXT("CATSIM_VERIFY gfx settle %s: %.0f frames in %.1f s = %.2f ms/frame"), *Key, RunFrames, RunTime, Ms);
+							Metrics->SetNumberField(TEXT("settle_gpu_ms_") + Key, Gpu);
+							UE_LOG(LogCatVerify, Display, TEXT("CATSIM_VERIFY gfx settle %s: %.0f frames in %.1f s = %.2f ms/frame, GPU %.2f ms (%.0f frames)"),
+								*Key, RunFrames, RunTime, Ms, Gpu, Metrics->GetNumberField(GN));
 						}
 						if (APlayerController* P = PC())
 						{

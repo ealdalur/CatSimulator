@@ -109,9 +109,9 @@ Set `CATSIM_STEPS` to run a subset; the default runs all five.
 |---|---|
 | `materials` | Master materials, built in C++ by `UCatEditorLibrary::BuildMasterMaterial`: <ul><li>window glass (ThinTranslucent)</li><li>frosted glass</li><li>pool (SingleLayerWater)</li><li>shower curtain (TwoSidedFoliage)</li><li>cat coat (Cloth / Specular 0.12)</li><li>cat shell fur and its post-process filter</li><li>cat strand fur (path tracer)</li><li>eyes (ClearCoat)</li><li>vehicle paint</li><li>grass</li><li>sky dome</li></ul> Also creates `MPC_CatWorld` and the physical materials. |
 | `cats` | Interchange import into `/Game/Characters/Cats/<Name>/`. All three cats share Cheezit's 31-bone skeleton and get 27 clips each. Also builds `DA_<Name>` profiles and the coat/eye material instances. |
-| `world` | <ul><li>hero zones, doors, props, neighbourhood chunks, ISM sources, vehicles, grass tuft</li><li>the sky EXRs, imported as long-lat TextureCubes</li><li>material remapping</li></ul> |
+| `world` | <ul><li>hero zones, doors, props, neighbourhood chunks, ISM sources, vehicles, grass patches</li><li>the sky EXRs, imported as long-lat TextureCubes</li><li>material remapping</li></ul> |
 | `collision` | Complex-as-simple on architecture; convex or box shapes on props. |
-| `level` | <ul><li>actors, ISM groups, doors, props, easter eggs, Roborock</li><li>the selection stage and the 3 cats</li><li>nav links and HISM grass</li><li>sun, SkyLight, sky dome, post-process volume, reverb volumes, nav bounds</li><li>25 CineCameras with fixed exposure</li></ul> Then saves the map. |
+| `level` | <ul><li>actors, ISM groups, doors, props, easter eggs, Roborock</li><li>the selection stage and the 3 cats</li><li>nav links and the lawn grass (tiled at build time, saved with the map)</li><li>sun, SkyLight, sky dome, post-process volume, reverb volumes, nav bounds</li><li>25 CineCameras with fixed exposure</li></ul> Then saves the map. |
 
 The builder is idempotent. An asset folder that already has content is skipped unless `/reimport` is used.
 
@@ -602,13 +602,35 @@ The gameplay verification (`/verify`) is separate and does not run during the au
     - nothing may stand between the lens and the cats, tested with 17×13 complex-collision rays.
   - The result is logged as `Selection lineup:`. When it falls back to the actor's position, the log line
     includes per-test rejection counts.
+- **Lawn grass.** The blend's lawns are millions of real blade meshes (3–5.5 cm, about 2,000–5,500 blades per m²).
+  The game rebuilds them as tiles, so every lawn in the neighbourhood looks like the hero lawn:
+  - The exporter finds blade meshes from their geometry, not their names: thousands of tiny loose parts, each a few
+    centimetres tall. Blades with the same materials form a family (F0 natural lawn, F1 the backyard's synthetic
+    turf). It cuts 25 cm patches (4 variants) and 12.5 cm edge patches from the hero lawns at their median density,
+    gives every blade one of the family's colours by its share of the source faces, and finds the surfaces the
+    blades grow on by casting rays down from their roots. Output: `Instances/grass_patches.glb` and
+    `lawns_manifest.json`.
+  - Every patch has two far versions, used as LOD 1 and 2: 40 % of the blades at 2× width from 12 m, and 15 % at
+    3.5× from 25 m. The material cross-fades between LODs (dithered), so they don't pop. The far versions are named
+    `_Far1`/`_Far2`, because Interchange reads `_LOD1` as its own LOD naming scheme.
+    `UCatEditorLibrary::SetMeshLods` attaches them, because `StaticMeshEditorSubsystem` is not loaded in the
+    commandlet.
+  - `ALawnGrassManager` tiles every surface that uses a family's surface material on a world-aligned grid, at build
+    time. It places a full patch where traces at the centre and 4 corners all hit lawn, and quarter patches
+    otherwise. Tiling covers the nav bounds plus 100 m and is saved with the map: 414,475 patches in 16
+    hierarchical instanced components, culled by distance (60 m) and by the view.
+  - Cost, on the dev laptop at 1600×1200 (GPU ms, grass vs. none): Cam_01 +1.0, Cam_02 +2.7, Cam_04 +1.8. Without
+    LODs it was +1.2 / +4.9 / +4.1. Grass in ray tracing and grass shadows cost no measurable time, and they give
+    the blades the self-shadowing Cycles shows, so both stay on.
+  - Console: `cat.grass.Height <scale>` (1 = the blend's height), `cat.grass.Cull <cm>`, `cat.grass.RT 0|1`,
+    `cat.grass.Shadows 0|1`.
 - **On-screen engine messages.** Engine diagnostics stay in the log and are not drawn over the game. This
   covers the ray-tracing PSO fallback notice, the RT geometry budget and shader compilation.
   `DefaultEngine.ini` sets `bEnableOnScreenDebugMessages=False` and `bSuppressMapWarnings=True` for this.
 - **Ray-tracing geometry budget.** The red "RAY TRACING GEOMETRY - ALWAYS RESIDENT MEMORY EXCEEDS 20% OF THE
   BUDGET" message compares the BLAS memory of each mesh's coarsest LOD with
-  `r.RayTracing.ResidentGeometryMemoryPoolSizeInMB`. The default is 400 MB. Every mesh here has a single LOD, so
-  all of it is always resident: about 190–240 MB. The pool is a streaming budget, not an allocation, and
+  `r.RayTracing.ResidentGeometryMemoryPoolSizeInMB`. The default is 400 MB. Every mesh here except the grass patches has a single LOD, so
+  nearly all of it is always resident: about 190–240 MB. The pool is a streaming budget, not an allocation, and
   `DefaultEngine.ini` raises it to 1536 MB.
 
 ## Implementation notes and deviations

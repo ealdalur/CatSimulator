@@ -19,7 +19,7 @@ Outputs (all relative to --out):
     Instances/nb_chunks_*.glb          merged unique neighbourhood geometry (world-space)
     Instances/nb_instanced.glb         de-duplicated shared meshes (local space) -> ISM
     Instances/vehicles.glb             one decimated mesh per vehicle / template class (local space) -> ISM
-    Instances/grass_tuft.glb           procedural 3-segment curved grass tuft for HISM scattering
+    Instances/grass_patches.glb        grass patches cut from the source blade meshes, tiled over the lawns by HISM
     ViewTransform/view_lut.png/.json   the scene's view transform + look baked to a 64^3 LUT (game tonemapper)
     Manifests/*.json                   world_layout, doors, props, cameras, lawns, perches, easter_eggs, lighting,
                                        _coplanar (z-fighting faces pushed apart, see coplanar_pushes)
@@ -106,7 +106,6 @@ HERO_ZONES = {
 }
 NEIGHBOR_COLLECTION = "01_Neighborhood_And_Street"
 
-BLADES_RE = re.compile(r"_Blades3D$")
 VEHICLE_TPL_RE = re.compile(r"^(NV_Tpl_|Tpl_car_)")
 
 
@@ -2704,7 +2703,7 @@ def export_props(geo, excluded):
     small = []
     for o in geo:
         z = obj_zone(o)
-        if z not in HERO_ZONES or z == "03_House_Shell_And_Roof" or o.name in excluded or BLADES_RE.search(o.name):
+        if z not in HERO_ZONES or z == "03_House_Shell_And_Roof" or o.name in excluded or is_grass_blades(o):
             continue
         mn, mx = world_bbox(o)
         if max(mx - mn) > 0.65:
@@ -2844,7 +2843,7 @@ def export_hero(geo, excluded):
     by_zone = defaultdict(list)
     for o in geo:
         z = obj_zone(o)
-        if z not in HERO_ZONES or o.name in excluded or BLADES_RE.search(o.name):
+        if z not in HERO_ZONES or o.name in excluded or is_grass_blades(o):
             continue
         # by UE translucency (ue_translucent), faces split for mixed objects: an opaque section anywhere in a
         # glass chunk put every window into Lumen's opaque ray mask (the LitterRobot OLED / phone screens / olive-oil
@@ -2924,7 +2923,7 @@ def is_body_paint(name):
 def export_instances(geo, vehicle_instances, template_instances, excluded=frozenset()):
     # Disable bevel modifiers on neighbourhood objects (in memory) to keep the BVH lean
     # (door-rig leaves are exported as doors, not baked into the chunks)
-    nb = [o for o in geo if obj_zone(o) == NEIGHBOR_COLLECTION and not BLADES_RE.search(o.name) and o.name not in excluded]
+    nb = [o for o in geo if obj_zone(o) == NEIGHBOR_COLLECTION and not is_grass_blades(o) and o.name not in excluded]
     for o in nb:
         for m in o.modifiers:
             if m.type == "BEVEL":
@@ -3067,74 +3066,329 @@ def export_instances(geo, vehicle_instances, template_instances, excluded=frozen
 # ----------------------------------------------------------------------------------------------
 # Grass tuft + lawns
 # ----------------------------------------------------------------------------------------------
-def export_grass_and_lawns(geo):
-    import random
-    rnd = random.Random(7931)
-    bm = bmesh.new()
-    uv = bm.loops.layers.uv.new("UVMap")
-    # UV1.x = per-blade id: M_GrassTuft picks one of the source's four blade colours (Blade_Lush/Meadow/Olive/Straw3D)
-    bid = bm.loops.layers.uv.new("BladeID")
-    for b in range(24):
-        ang = rnd.uniform(0, 2 * math.pi)
-        r0 = math.sqrt(rnd.uniform(0.0, 1.0)) * 0.05
-        base = Vector((math.cos(ang) * r0, math.sin(ang) * r0, 0))
-        h = rnd.uniform(0.06, 0.15)
-        blade_id = rnd.random()
-        w = rnd.uniform(0.004, 0.007)
-        lean_dir = Vector((math.cos(ang + rnd.uniform(-0.6, 0.6)), math.sin(ang + rnd.uniform(-0.6, 0.6)), 0))
-        lean = rnd.uniform(0.15, 0.55)
-        side = Vector((-lean_dir.y, lean_dir.x, 0))
-        rows = []
-        for s in range(4):
-            t = s / 3.0
-            p = base + lean_dir * (lean * h * t * t) + Vector((0, 0, h * t * (1 - 0.25 * lean * t)))
-            ww = w * (1.0 - 0.85 * t)
-            rows.append((bm.verts.new(p - side * ww), bm.verts.new(p + side * ww), t))
-        for s in range(3):
-            a0, a1, t0 = rows[s]
-            b0, b1, t1 = rows[s + 1]
-            f = bm.faces.new((a0, a1, b1, b0))
-            for loop, (u, v) in zip(f.loops, ((0, t0), (1, t0), (1, t1), (0, t1))):
-                loop[uv].uv = (u, v)
-                loop[bid].uv = (blade_id, 0.0)
-    me = bpy.data.meshes.new("SM_GrassTuft")
-    bm.to_mesh(me)
-    bm.free()
-    mat = bpy.data.materials.new("Grass_Tuft")
-    mat.use_nodes = True
-    p = mat.node_tree.nodes.get("Principled BSDF")
-    p.inputs["Base Color"].default_value = (0.12, 0.26, 0.05, 1)
-    p.inputs["Roughness"].default_value = 0.6
-    me.materials.append(mat)
-    ob = bpy.data.objects.new("SM_GrassTuft", me)
-    TMP_COLL.objects.link(ob)
-    export_glb(os.path.join(OUT, "Instances", "grass_tuft.glb"), [ob])
-    free_objects([ob])
+# ----------------------------------------------------------------------------------------------
+# Lawns: the source's 3D grass blades become tiled patches (instanced by ALawnGrassManager)
+# ----------------------------------------------------------------------------------------------
+GRASS_PATCH = 0.25      # m: square patch side; lawn edges take quarter patches (GRASS_PATCH / 2)
+GRASS_VARIANTS = 4      # patches per blade family, each tiled at 4 quarter turns
+# far versions of each patch (the HISM's LOD 1 and 2, from GRASS_LOD_M away): a share of the blades, wider
+GRASS_LODS = ((0.4, 2.0), (0.15, 3.5))
+GRASS_LOD_M = (12.0, 25.0)
+_BLADES = {}            # object name -> blade data (see grass_blades), or None
 
-    lawns = []
+
+def _loose_parts(edges, nv):
+    """Connected-component label per vertex (the smallest vertex index of its part)."""
+    import numpy as np
+    lab = np.arange(nv)
+    if not len(edges):
+        return lab
+    a, b = edges[:, 0], edges[:, 1]
+    while True:
+        m = np.minimum(lab[a], lab[b])
+        new = lab.copy()
+        np.minimum.at(new, a, m)
+        np.minimum.at(new, b, m)
+        new = new[new]
+        if np.array_equal(new, lab):
+            return lab
+        lab = new
+
+
+def grass_blades(o):
+    """Blade data when o is a grass-blade mesh, else None. From the geometry: thousands of loose parts of at most a
+    few faces, each a few centimetres tall, spread over a flat area (Cycles' 3D lawn blades and the synthetic
+    turf). Cached; the data (world space) feeds the patches and the lawn-surface lookup."""
+    import numpy as np
+    if o.name in _BLADES:
+        return _BLADES[o.name]
+    _BLADES[o.name] = None
+    if o.type != "MESH" or len(o.data.polygons) < 20000:
+        return None
+    mn, mx = world_bbox(o)
+    if mx.z - mn.z > 0.5:
+        return None
+    dg = depsgraph()
+    me = bpy.data.meshes.new_from_object(o.evaluated_get(dg), preserve_all_data_layers=False, depsgraph=dg)
+    try:
+        nv, nf = len(me.vertices), len(me.polygons)
+        co = np.empty(nv * 3)
+        me.vertices.foreach_get("co", co)
+        M = np.array(o.matrix_world)
+        co = co.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3]
+        ed = np.empty(len(me.edges) * 2, np.int64)
+        me.edges.foreach_get("vertices", ed)
+        lab = _loose_parts(ed.reshape(-1, 2), nv)
+        parts, comp = np.unique(lab, return_inverse=True)
+        comp = comp.ravel()
+        if len(parts) < 5000 or nf / len(parts) > 4:
+            return None
+        zmin = np.full(len(parts), np.inf)
+        np.minimum.at(zmin, comp, co[:, 2])
+        zmax = np.full(len(parts), -np.inf)
+        np.maximum.at(zmax, comp, co[:, 2])
+        h = zmax - zmin
+        if np.median(h) > 0.2:
+            return None
+        # blade root: its lowest vertex
+        order = np.lexsort((co[:, 2], comp))
+        cuts = np.flatnonzero(np.diff(comp[order])) + 1
+        root = co[order[np.r_[0, cuts]]]
+        tip = co[order[np.r_[cuts - 1, len(order) - 1]]]
+        loop_start = np.empty(nf, np.int64)
+        me.polygons.foreach_get("loop_start", loop_start)
+        loop_total = np.empty(nf, np.int64)
+        me.polygons.foreach_get("loop_total", loop_total)
+        lv = np.empty(len(me.loops), np.int64)
+        me.loops.foreach_get("vertex_index", lv)
+        mi = np.empty(nf, np.int64)
+        me.polygons.foreach_get("material_index", mi)
+        slots = [s.material for s in o.material_slots]
+        mats = [slots[i].name if i < len(slots) and slots[i] else "" for i in range(max(len(slots), 1))]
+        d = dict(co=co, comp=comp, root=root, tip=tip, height=h, zmin=zmin, loop_start=loop_start, loop_total=loop_total, lv=lv,
+                 face_comp=comp[lv[loop_start]], face_mat=np.array(mats, object)[np.clip(mi, 0, len(mats) - 1)],
+                 materials=sorted(set(mats) - {""}), hero=obj_zone(o) in HERO_ZONES)
+        _BLADES[o.name] = d
+        return d
+    finally:
+        bpy.data.meshes.remove(me)
+
+
+def is_grass_blades(o):
+    return grass_blades(o) is not None
+
+
+def _blade_color(name):
+    """Linear base colour of a blade material: its Principled BSDF's unlinked Base Color, else the viewport colour."""
+    m = bpy.data.materials.get(name)
+    if m is None:
+        return [0.1, 0.2, 0.05]
+    if m.use_nodes and m.node_tree:
+        for n in m.node_tree.nodes:
+            if n.bl_idname == "ShaderNodeBsdfPrincipled" and not n.inputs["Base Color"].is_linked:
+                return [round(float(c), 5) for c in n.inputs["Base Color"].default_value[:3]]
+    return [round(float(c), 5) for c in m.diffuse_color[:3]]
+
+
+def _surface_hits(blade_objs, geo, n=300):
+    """Materials of the faces just under the blade roots (sampled), per surface object: what the blades grow on."""
+    import numpy as np
+    from mathutils.bvhtree import BVHTree
+    from collections import Counter
+    hits = Counter()
+    dg = depsgraph()
+    cands = [g for g in geo if g.type == "MESH" and not is_grass_blades(g)]
+    boxes = {g.name: world_bbox(g) for g in cands}
+    cache = {}
+    for o in blade_objs:
+        d = grass_blades(o)
+        mn, mx = world_bbox(o)
+        near = [g for g in cands if boxes[g.name][0].x < mx.x and boxes[g.name][1].x > mn.x and boxes[g.name][0].y < mx.y
+                and boxes[g.name][1].y > mn.y and boxes[g.name][0].z < mn.z + 0.3 and boxes[g.name][1].z > mn.z - 0.3]
+        rs = np.random.default_rng(7931).choice(len(d["root"]), min(n, len(d["root"])), replace=False)
+        trees = []
+        for g in near:
+            if g.name not in cache:
+                me = bpy.data.meshes.new_from_object(g.evaluated_get(dg), preserve_all_data_layers=False, depsgraph=dg)
+                me.transform(g.matrix_world)
+                tree = BVHTree.FromPolygons([v.co.copy() for v in me.vertices], [tuple(p.vertices) for p in me.polygons])
+                pm = [p.material_index for p in me.polygons]
+                slots = [s.material.name if s.material else "" for s in g.material_slots] or [""]
+                cache[g.name] = (tree, pm, slots)
+                bpy.data.meshes.remove(me)
+            trees.append(cache[g.name])
+        for r in rs:
+            org = Vector(d["root"][r]) + Vector((0, 0, 0.01))
+            best = None
+            for tree, pm, slots in trees:
+                loc, _nrm, idx, dist = tree.ray_cast(org, Vector((0, 0, -1)), 0.3)
+                if loc is not None and (best is None or dist < best[0]):
+                    best = (dist, slots[min(pm[idx], len(slots) - 1)])
+            if best and best[1]:
+                hits[best[1]] += 1
+    return hits
+
+
+def _patch_object(name, d_list, center, mats, share, rng, keep=1.0, widen=1.0):
+    """A mesh object of the chosen blades (list of (blade data, part ids)), roots on z = 0 around `center` (x, y).
+    UV0 = (0.5, height along the blade), BladeID.x = (material index + 0.5) / 4 for M_GrassTuft's colour pick.
+    Each blade's material is drawn from the family's face shares: the source assigns them in clumps, and a clump
+    repeated by the tiling every patch width reads as a pattern. keep / widen: a far version with that share of the
+    blades, each `widen` times as wide about its root-to-tip line (the same seed keeps the colours per blade)."""
+    import numpy as np
+    verts, faces, ids, ts = [], [], [], []
+    for d, sel in d_list:
+        pick = dict(zip(sel.tolist(), rng.choice(len(share), len(sel), p=np.asarray(share) / sum(share)).tolist()))
+        if keep < 1.0:
+            sel = sel[np.random.default_rng(len(sel)).random(len(sel)) < keep]
+        want = np.zeros(len(d["root"]), bool)
+        want[sel] = True
+        fsel = np.flatnonzero(want[d["face_comp"]])
+        used = {}
+        for f in fsel:
+            ls, lt = d["loop_start"][f], d["loop_total"][f]
+            poly = []
+            for vi in d["lv"][ls:ls + lt]:
+                vi = int(vi)
+                if vi not in used:
+                    c = d["comp"][vi]
+                    p = d["co"][vi]
+                    if widen != 1.0:
+                        r0, ax = d["root"][c], d["tip"][c] - d["root"][c]
+                        on = r0 + ax * (np.dot(p - r0, ax) / max(np.dot(ax, ax), 1e-12))
+                        p = on + (p - on) * widen
+                    used[vi] = len(verts)
+                    verts.append((p[0] - center[0], p[1] - center[1], p[2] - d["zmin"][c]))
+                    ts.append((p[2] - d["zmin"][c]) / max(d["height"][c], 1e-4))
+                poly.append(used[vi])
+            faces.append(poly)
+            ids.append(pick[int(d["face_comp"][f])] + 0.5)
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(verts, [], faces)
+    uv = me.uv_layers.new(name="UVMap")
+    bid = me.uv_layers.new(name="BladeID")
+    for p, i in zip(me.polygons, ids):
+        for li in p.loop_indices:
+            uv.data[li].uv = (0.5, ts[me.loops[li].vertex_index])
+            bid.data[li].uv = (i / 4.0, 0.0)
+    mat = bpy.data.materials.get("Grass_Tuft") or bpy.data.materials.new("Grass_Tuft")
+    me.materials.append(mat)
+    ob = bpy.data.objects.new(name, me)
+    TMP_COLL.objects.link(ob)
+    return ob
+
+
+def export_grass_and_lawns(geo):
+    """Grass from the source's blade meshes (grass_blades): per family of blade materials, GRASS_VARIANTS square
+    patches cut from the source lawns where their blade density is typical (roots flattened onto z = 0) plus quarter
+    patches for lawn edges, and the lawns to tile them on - every surface whose material the family's blades grow
+    on, including the lawns Blender leaves flat."""
+    import numpy as np
+    from collections import Counter
+    t0 = time.time()
+    blades = [o for o in geo if is_grass_blades(o)]
+    log("  grass: %d blade meshes found (%.0f s)" % (len(blades), time.time() - t0))
+    fams = defaultdict(list)
+    for o in blades:
+        fams[tuple(grass_blades(o)["materials"])].append(o)
+    rnd = np.random.default_rng(7931)
+    families, objs, lawns = [], [], []
+    surf_owner = {}
+    for fi, (mats, members) in enumerate(sorted(fams.items(), key=lambda kv: -sum(len(grass_blades(o)["root"]) for o in kv[1]))):
+        mats = list(mats)[:4]
+        fname = "F%d" % fi
+        src = [o for o in members if grass_blades(o)["hero"]] or members
+        roots = np.concatenate([grass_blades(o)["root"][:, :2] for o in src])
+        owner = np.concatenate([np.full(len(grass_blades(o)["root"]), k) for k, o in enumerate(src)])
+        cell = np.floor(roots / GRASS_PATCH).astype(np.int64)
+        keys, inv, cnt = np.unique(cell, axis=0, return_inverse=True, return_counts=True)
+        inv = inv.ravel()
+        have = {tuple(k): c for k, c in zip(keys.tolist(), cnt.tolist())}
+        inner = [i for i, k in enumerate(keys.tolist())
+                 if all((k[0] + dx, k[1] + dy) in have for dx in (-1, 0, 1) for dy in (-1, 0, 1))]
+        if not inner:
+            log("  grass: family %s has no interior patch, skipped" % "/".join(mats))
+            continue
+        target = float(np.median(cnt[inner]))
+        near = sorted(inner, key=lambda i: abs(cnt[i] - target))[:max(GRASS_VARIANTS * 3, 1)]
+        faces = Counter()
+        for o in members:
+            faces.update(grass_blades(o)["face_mat"].tolist())
+        share = [faces[m] / max(1, sum(faces.values())) for m in mats]
+        pick = rnd.choice(near, min(GRASS_VARIANTS, len(near)), replace=False)
+        full, edge = [], []
+        for v, ci in enumerate(pick):
+            c0 = (keys[ci] + 0.5) * GRASS_PATCH
+            members_in = np.flatnonzero(inv == ci)
+            dl = []
+            for k, o in enumerate(src):
+                ids = members_in[owner[members_in] == k] - (owner == k).argmax()
+                if len(ids):
+                    dl.append((grass_blades(o), ids))
+            nm = "SM_Grass_%s_%d" % (fname, v)
+            st = rnd.bit_generator.state
+            objs.append(_patch_object(nm, dl, c0, mats, share, rnd))
+            for li, (kp, wd) in enumerate(GRASS_LODS):
+                rnd.bit_generator.state = st
+                objs.append(_patch_object("%s_Far%d" % (nm, li + 1), dl, c0, mats, share, rnd, kp, wd))
+            full.append(nm)
+            # quarter patch: the blades of quadrant v % 4, around its own centre
+            qx, qy = (v % 2), (v // 2) % 2
+            qc = c0 + (np.array([qx, qy]) - 0.5) * GRASS_PATCH * 0.5
+            dq = []
+            for dd, ids in dl:
+                r = dd["root"][ids, :2]
+                inq = ((r[:, 0] >= qc[0] - GRASS_PATCH / 4) & (r[:, 0] < qc[0] + GRASS_PATCH / 4) &
+                       (r[:, 1] >= qc[1] - GRASS_PATCH / 4) & (r[:, 1] < qc[1] + GRASS_PATCH / 4))
+                if inq.any():
+                    dq.append((dd, ids[inq]))
+            nq = "SM_GrassEdge_%s_%d" % (fname, v)
+            st = rnd.bit_generator.state
+            objs.append(_patch_object(nq, dq, qc, mats, share, rnd))
+            for li, (kp, wd) in enumerate(GRASS_LODS):
+                rnd.bit_generator.state = st
+                objs.append(_patch_object("%s_Far%d" % (nq, li + 1), dq, qc, mats, share, rnd, kp, wd))
+            edge.append(nq)
+        allh = np.concatenate([grass_blades(o)["height"] for o in members])
+        t1 = time.time()
+        hits = _surface_hits(members, geo)
+        log("  grass: surfaces under %d blade meshes sampled (%.0f s)" % (len(members), time.time() - t1))
+        tot = max(1, sum(hits.values()))
+        surfaces = sorted(m for m, c in hits.items() if c >= 0.1 * tot)
+        for s in surfaces:
+            surf_owner.setdefault(s, fname)
+        families.append(dict(name=fname, blade_materials=mats, colors=[_blade_color(m) for m in mats],
+                             face_share=[round(faces[m] / max(1, sum(faces.values())), 3) for m in mats],
+                             source_objects=sorted(o.name for o in members), patch_source=sorted(o.name for o in src),
+                             patch_m=GRASS_PATCH, edge_m=GRASS_PATCH / 2, patches=full, edge_patches=edge,
+                             lods=[dict(suffix="_Far%d" % (i + 1), keep=k, widen=w, from_m=GRASS_LOD_M[i])
+                                   for i, (k, w) in enumerate(GRASS_LODS)],
+                             blades_per_m2=round(target / GRASS_PATCH ** 2), blades_per_patch=round(target),
+                             height_cm=dict(p10=round(float(np.percentile(allh, 10)) * 100, 2),
+                                            p50=round(float(np.median(allh)) * 100, 2),
+                                            p90=round(float(np.percentile(allh, 90)) * 100, 2)),
+                             surfaces=surfaces, surface_hits=dict(hits)))
+        log("  grass family %s %s: %d source blades, %.0f blades/m2 in its patches, height p50 %.1f cm, grows on %s"
+            % (fname, "/".join(mats), len(allh), target / GRASS_PATCH ** 2, np.median(allh) * 100, surfaces))
+    export_glb(os.path.join(OUT, "Instances", "grass_patches.glb"), objs)
+    free_objects(objs)
+    # lawns: every non-blade surface with a family's surface material (the faces of that material only)
+    dg = depsgraph()
     for o in geo:
-        if BLADES_RE.search(o.name):
-            mn, mx = world_bbox(o)
-            z = obj_zone(o)
-            a, b = b2ue_pos(mn), b2ue_pos(mx)
-            lawns.append(dict(name=o.name.replace("_Blades3D", ""), hero=z in HERO_ZONES,
-                              source_blade_tris=sum(len(p.vertices) - 2 for p in o.data.polygons),
-                              min_ue=[min(a[i], b[i]) for i in range(3)], max_ue=[max(a[i], b[i]) for i in range(3)]))
-    # hero back-yard turf (no blade mesh in source) - include lawn surfaces of the hero lot as well
-    for o in geo:
-        if obj_zone(o) in HERO_ZONES and re.search(r"(Lawn|Turf)", o.name) and not BLADES_RE.search(o.name):
-            mn, mx = world_bbox(o)
-            if (mx.x - mn.x) * (mx.y - mn.y) < 2.0:
+        if o.type != "MESH" or is_grass_blades(o):
+            continue
+        names = [s.material.name if s.material else "" for s in o.material_slots]
+        if not any(n in surf_owner for n in names):
+            continue
+        me = bpy.data.meshes.new_from_object(o.evaluated_get(dg), preserve_all_data_layers=False, depsgraph=dg)
+        me.transform(o.matrix_world)
+        per = defaultdict(lambda: [Vector((1e9, 1e9, 1e9)), Vector((-1e9, -1e9, -1e9)), 0.0, set()])
+        for p in me.polygons:
+            n = names[p.material_index] if p.material_index < len(names) else ""
+            f = surf_owner.get(n)
+            if f is None or abs(p.normal.z) < 0.5:  # either winding: some lawns are modelled facing down
+                continue
+            e = per[f]
+            for vi in p.vertices:
+                c = me.vertices[vi].co
+                e[0] = Vector((min(e[0].x, c.x), min(e[0].y, c.y), min(e[0].z, c.z)))
+                e[1] = Vector((max(e[1].x, c.x), max(e[1].y, c.y), max(e[1].z, c.z)))
+            e[2] += p.area
+            e[3].add(n)
+        bpy.data.meshes.remove(me)
+        for f, (mn, mx, area, used) in per.items():
+            if area < 0.05:
                 continue
             a, b = b2ue_pos(mn), b2ue_pos(mx)
-            nm = o.name
-            if any(l["name"] == nm for l in lawns):
-                continue
-            lawns.append(dict(name=nm, hero=True, source_blade_tris=0,
+            lawns.append(dict(name=o.name, family=f, hero=obj_zone(o) in HERO_ZONES, area_m2=round(area, 2),
+                              surfaces=sorted(used),
                               min_ue=[min(a[i], b[i]) for i in range(3)], max_ue=[max(a[i], b[i]) for i in range(3)]))
-    write_json("lawns_manifest.json", dict(note="3D grass blade meshes stripped; scatter SM_GrassTuft via HISM",
-                                           stripped_blade_tris=sum(l["source_blade_tris"] for l in lawns),
-                                           lawns=lawns))
+    log("  lawns: %d surfaces, %.0f m2 (%d hero)" % (len(lawns), sum(l["area_m2"] for l in lawns),
+                                                      sum(1 for l in lawns if l["hero"])))
+    write_json("lawns_manifest.json", dict(
+        note="source blade meshes stripped; ALawnGrassManager tiles each family's patches over its lawns",
+        stripped_blades=int(sum(len(grass_blades(o)["root"]) for o in blades)),
+        blade_objects=sorted(o.name for o in blades), families=families, lawns=lawns))
 
 
 # ----------------------------------------------------------------------------------------------
@@ -3364,14 +3618,13 @@ def write_name_rules_report():
     tpls = sorted({o.instance_collection.name for o in SCENE.objects if o.instance_type == "COLLECTION" and o.instance_collection})
     rep["vehicle_templates"] = [t for t in tpls if VEHICLE_TPL_RE.match(t)]
     rep["other_templates"] = [t for t in tpls if not VEHICLE_TPL_RE.match(t)]
-    rep["grass_blade_meshes"] = sorted(o.name for o in SCENE.objects if BLADES_RE.search(o.name))
-    rep["hero_lawns"] = sorted(o.name for o in SCENE.objects if obj_zone(o) in HERO_ZONES and re.search(r"(Lawn|Turf)", o.name) and not BLADES_RE.search(o.name))
+    rep["grass_blade_meshes"] = sorted(o.name for o in SCENE.objects if o.type == "MESH" and not o.hide_render and is_grass_blades(o))
     rep["night_lights"] = sorted(o.name for o in SCENE.objects if o.type == "LIGHT" and o.name.startswith("NightOpt"))
     rep["body_paint_materials"] = sorted({m.name for m in bpy.data.materials if is_body_paint(m.name)})
     rep["doors"] = dict(interior=sorted(INTERIOR_DOORS), exterior_hinged=sorted(EXTERIOR_HINGED), sliding=sorted(SLIDING), overhead=sorted(OVERHEAD))
     rep["perches"] = [p[0] for p in PERCHES]
     rep["prop_categories"] = sorted(PROP_WORDS)
-    for k in ("vehicle_templates", "grass_blade_meshes", "hero_lawns", "night_lights", "body_paint_materials"):
+    for k in ("vehicle_templates", "grass_blade_meshes", "night_lights", "body_paint_materials"):
         if not rep[k]:
             log("  WARN name rule %s matches nothing (renamed in the .blend?)" % k)
     write_json("_name_rules.json", rep)
