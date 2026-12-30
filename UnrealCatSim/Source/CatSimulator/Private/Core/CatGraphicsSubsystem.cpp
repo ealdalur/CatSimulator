@@ -18,6 +18,8 @@
 #include "Misc/Parse.h"
 #include "RHIGlobals.h"
 #include "RenderUtils.h"
+#include "Engine/PostProcessVolume.h"
+#include "CatCharacter.h"
 
 namespace CatQualityCal
 {
@@ -321,6 +323,13 @@ void UCatGraphicsSubsystem::ApplyMode(ECatRenderMode NewMode)
 {
 	Mode = NewMode;
 	RestoreTierCVars();  // back to the High values; the gameplay branch re-applies the level's overrides
+	if (UWorld* W = GetGameInstance() ? GetGameInstance()->GetWorld() : nullptr)
+	{
+		for (TActorIterator<ACatCharacter> It(W); It; ++It)
+		{
+			It->RefreshFur();
+		}
+	}
 	if (Mode == ECatRenderMode::PathTracer)
 	{
 		// Path tracer: photo mode (and the verification's reference captures, which set their own sample count) -
@@ -532,4 +541,57 @@ void UCatGraphicsSubsystem::Tick(float DeltaTime)
 	{
 		SwapPathTracerTwins(true);  // the path tracer was applied before this world's components existed (startup / level change)
 	}
+	UpdateFurDenoise();
+}
+
+void UCatGraphicsSubsystem::UpdateFurDenoise()
+{
+	// Shell-fur filter (M_CatFurDenoise, before TSR) on the level's unbound post-process volume, in the Lumen mode
+	// only: the path tracer wears strand fur and denoises its own frames. -CatNoFurDenoise leaves it off (A/B
+	// comparisons). Only while a cat wears shell fur; looked up once a second.
+	UWorld* W = GetGameInstance() ? GetGameInstance()->GetWorld() : nullptr;
+	if (W && (W != FurDenoiseWorld.Get() || W->GetRealTimeSeconds() >= FurDenoiseNextCheck))
+	{
+		FurDenoiseNextCheck = W->GetRealTimeSeconds() + 1.0;
+		bShellFurInWorld = false;
+		for (TActorIterator<ACatCharacter> It(W); It && !bShellFurInWorld; ++It)
+		{
+			bShellFurInWorld = It->WantsFurFilter();
+		}
+	}
+	const bool bWant = Mode == ECatRenderMode::LumenHWRT && bShellFurInWorld && !FParse::Param(FCommandLine::Get(), TEXT("CatNoFurDenoise"));
+	if (!W || (W == FurDenoiseWorld.Get() && bWant == bFurDenoiseOn))
+	{
+		return;
+	}
+	if (!FurDenoiseMat)
+	{
+		FurDenoiseMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/PostProcess/M_CatFurDenoise.M_CatFurDenoise"), nullptr, LOAD_Quiet | LOAD_NoWarn);
+		// -CatFurDenoiseDebug: paint the fur mask instead (fur pixels green)
+		if (FurDenoiseMat && FParse::Param(FCommandLine::Get(), TEXT("CatFurDenoiseDebug")))
+		{
+			UMaterialInstanceDynamic* MID = UMaterialInstanceDynamic::Create(FurDenoiseMat, this);
+			MID->SetScalarParameterValue(TEXT("Debug"), 1.f);
+			FurDenoiseMat = MID;
+		}
+	}
+	int32 Volumes = 0;
+	for (TActorIterator<APostProcessVolume> It(W); It && FurDenoiseMat; ++It)
+	{
+		if (!It->bUnbound)
+		{
+			continue;
+		}
+		TArray<FWeightedBlendable>& A = It->Settings.WeightedBlendables.Array;
+		A.RemoveAll([this](const FWeightedBlendable& B) { return B.Object == FurDenoiseMat; });
+		if (bWant)
+		{
+			A.Add(FWeightedBlendable(1.f, FurDenoiseMat));
+		}
+		++Volumes;
+	}
+	FurDenoiseWorld = W;
+	bFurDenoiseOn = bWant;
+	UE_LOG(LogCatSim, Log, TEXT("Fur denoise %s (%d volume(s)%s)"), bWant ? TEXT("on") : TEXT("off"), Volumes,
+		FurDenoiseMat ? TEXT("") : TEXT(", material missing"));
 }

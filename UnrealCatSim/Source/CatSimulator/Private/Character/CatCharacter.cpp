@@ -1,4 +1,5 @@
 #include "CatCharacter.h"
+#include "CatGraphicsSubsystem.h"
 #include "CatAnimInstance.h"
 #include "CatBodyClearanceComponent.h"
 #include "CatProfileDataAsset.h"
@@ -19,6 +20,62 @@
 #include "GameFramework/SpringArmComponent.h"
 #include "PhysicalMaterials/PhysicalMaterial.h"
 #include "ReferenceSkeleton.h"
+#include "GroomAsset.h"
+#include "GroomBindingAsset.h"
+#include "GroomComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/StaticMesh.h"
+#include "UObject/ConstructorHelpers.h"
+#include "EngineUtils.h"
+#include "HAL/IConsoleManager.h"
+#include "SceneInterface.h"
+
+// Diagnostic switch for the "charged with light" glow (a cat that walked through the sunshine lit the floor and walls
+// around her indoors for a while, then it faded). Off, the cats leave Lumen's GI scene in the Lumen mode
+// (bAffectDynamicIndirectLighting); the engine then also leaves them out of the ray-traced reflections (floors, mirrors),
+// so on is the default and off is for telling whether the glow comes through Lumen's cached lighting of the cat.
+static void RefreshAllCatsFur(IConsoleVariable*)
+{
+	if (!GEngine)
+	{
+		return;
+	}
+	for (const FWorldContext& Ctx : GEngine->GetWorldContexts())
+	{
+		if (UWorld* W = Ctx.World())
+		{
+			for (TActorIterator<ACatCharacter> It(W); It; ++It)
+			{
+				It->RefreshFur();
+			}
+		}
+	}
+}
+
+// Diagnostic for the same glow: throws away the cats' Lumen surface-cache cards so they are captured and lit afresh.
+static FAutoConsoleCommandWithWorld CmdRecaptureCats(
+	TEXT("cat.gfx.RecaptureCats"),
+	TEXT("Rebuild the cats' Lumen surface cache (cards and their cached lighting)."),
+	FConsoleCommandWithWorldDelegate::CreateLambda([](UWorld* World)
+	{
+		if (!World || !World->Scene)
+		{
+			return;
+		}
+		for (TActorIterator<ACatCharacter> It(World); It; ++It)
+		{
+			if (It->GetMesh())
+			{
+				World->Scene->InvalidateLumenSurfaceCache_GameThread(It->GetMesh());
+			}
+		}
+	}));
+
+static TAutoConsoleVariable<int32> CVarCatsInLumenGI(
+	TEXT("cat.gfx.CatsInLumenGI"), 1,
+	TEXT("1 (default): the cats take part in Lumen's GI and its ray-traced reflections. 0: only in the path tracer - a diagnostic; ")
+	TEXT("it also takes them out of the reflections on floors and in mirrors."),
+	FConsoleVariableDelegate::CreateStatic(&RefreshAllCatsFur));
 
 ACatCharacter::ACatCharacter(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
@@ -101,6 +158,9 @@ ACatCharacter::ACatCharacter(const FObjectInitializer& ObjectInitializer)
 	Voice->SetRelativeLocation(FVector(12.f, 0, 8.f));
 
 	BodyClearance = CreateDefaultSubobject<UCatBodyClearanceComponent>(TEXT("BodyClearance"));
+	// strand fur rides the skeletal mesh (the binding skins every hair root to its triangle); assets from the profile
+	FurComp = CreateDefaultSubobject<UGroomComponent>(TEXT("Fur"));
+	FurComp->SetupAttachment(GetMesh());
 	auto MakeBody = [this](const TCHAR* Name)
 	{
 		USphereComponent* S = CreateDefaultSubobject<USphereComponent>(Name);
@@ -177,6 +237,7 @@ void ACatCharacter::InitializeFromProfile()
 			SK->SetSkeletalMeshAsset(M);
 		}
 	}
+	RefreshFur();
 	SK->SetAnimInstanceClass(UCatAnimInstance::StaticClass());
 	if (UCatAnimInstance* A = GetCatAnim())
 	{
@@ -193,6 +254,39 @@ void ACatCharacter::InitializeFromProfile()
 UCatAnimInstance* ACatCharacter::GetCatAnim() const
 {
 	return GetMesh() ? Cast<UCatAnimInstance>(GetMesh()->GetAnimInstance()) : nullptr;
+}
+
+void ACatCharacter::RefreshFur()
+{
+	if (FurComp && Profile)
+	{
+		// Strand fur is for the path tracer only: in the real-time modes it cost ~33 ms a frame on a close-up and its
+		// sampled lighting was grainy in motion; there the mesh's own shell layers (tools/cats/shells.py) are the fur.
+		const UCatGraphicsSubsystem* G = UCatGraphicsSubsystem::Get(this);
+		const bool bStrands = G && G->GetMode() == ECatRenderMode::PathTracer;
+		UGroomAsset* Fur = bStrands ? Profile->Fur.LoadSynchronous() : nullptr;
+		UGroomBindingAsset* Binding = Fur ? Profile->FurBinding.LoadSynchronous() : nullptr;
+		if (Fur && !Binding)
+		{
+			UE_LOG(LogCatSim, Warning, TEXT("%s: fur %s has no binding to the mesh; fur off"), *GetName(), *Fur->GetName());
+		}
+		if (FurComp->GroomAsset != (Binding ? Fur : nullptr) || FurComp->BindingAsset != Binding)
+		{
+			FurComp->SetGroomAsset(Binding ? Fur : nullptr, Binding);
+		}
+	}
+	// the mesh in Lumen's GI scene (and so in its ray-traced reflections) unless cat.gfx.CatsInLumenGI is 0
+	const UCatGraphicsSubsystem* G = UCatGraphicsSubsystem::Get(this);
+	const bool bIndirect = (G && G->GetMode() == ECatRenderMode::PathTracer) || CVarCatsInLumenGI.GetValueOnGameThread() != 0;
+	if (GetMesh() && GetMesh()->bAffectDynamicIndirectLighting != bIndirect)
+	{
+		GetMesh()->SetAffectDynamicIndirectLighting(bIndirect);
+	}
+}
+
+bool ACatCharacter::WantsFurFilter() const
+{
+	return Profile && Profile->bShellFur;
 }
 
 void ACatCharacter::FixMeshOrientation()

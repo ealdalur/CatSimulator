@@ -212,6 +212,12 @@ void ACatVerificationRunner::BeginPlay()
 	CaptureSPP = FMath::Clamp(CaptureSPP, 4, 4096);
 	const bool bGfxAudit = FParse::Param(FCommandLine::Get(), TEXT("CatGfxAudit"));
 	OutDir = FPaths::ConvertRelativePathToFull(bGfxAudit ? FPaths::ProjectDir() / TEXT("GraphicsAudit/Game") : FPaths::ProjectSavedDir() / TEXT("VerificationRenders"));
+	// -CatGfxOut=<dir> / -CatGfxScenes=<file>: a diagnostic shot list captured outside the audit's Game folder
+	FString OutOverride;
+	if (FParse::Value(FCommandLine::Get(), TEXT("CatGfxOut="), OutOverride))
+	{
+		OutDir = FPaths::ConvertRelativePathToFull(OutOverride);
+	}
 	IFileManager::Get().MakeDirectory(*OutDir, true);
 	Metrics = MakeShared<FJsonObject>();
 	PTProbe = FSceneViewExtensions::NewExtension<FCatPathTracerProbe>();
@@ -380,6 +386,22 @@ static float& GfxLumenSettleSeconds()
 {
 	static float Seconds = 24.f;
 	return Seconds;
+}
+
+// Motion capture (variant command "cat.gfx.orbit <deg/s> [s] [cat]"): after the settle the shot camera turns in place
+// (or with "cat", circles the cat nearest its view axis) for [s] seconds (default 0.4) and the frame is captured mid-swing, unpaused - the temporal
+// filters' (TSR, Lumen) ghosting in a fast camera pan, which a paused still capture never shows. 0 = still captures.
+static FVector3f& GfxOrbit()
+{
+	static FVector3f RateSecondsPivot(0.f, 0.4f, 0.f); // Z: 0 = turn in place, 1 = circle the cat nearest the view axis
+	return RateSecondsPivot;
+}
+
+static void OrbitCamera(ACameraActor* Cam, const FVector& Pos, const FVector& Fwd, const FVector& Up, const FVector& Pivot, float Deg)
+{
+	const FQuat Q(FVector::UpVector, FMath::DegreesToRadians(Deg));
+	Cam->SetActorLocationAndRotation(Pivot + Q.RotateVector(Pos - Pivot),
+		FRotationMatrix::MakeFromXZ(Q.RotateVector(Fwd), Q.RotateVector(Up)).Rotator());
 }
 
 float ACatVerificationRunner::SunLux() const
@@ -2180,7 +2202,12 @@ void ACatVerificationRunner::StageAuditCats(const TArray<TSharedPtr<FJsonValue>>
 
 void ACatVerificationRunner::BuildGraphicsAuditSteps()
 {
-	const FString ScenesPath = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / TEXT("GraphicsAudit/scenes.json"));
+	FString ScenesPath = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / TEXT("GraphicsAudit/scenes.json"));
+	FString ScenesOverride;
+	if (FParse::Value(FCommandLine::Get(), TEXT("CatGfxScenes="), ScenesOverride))
+	{
+		ScenesPath = FPaths::ConvertRelativePathToFull(ScenesOverride);
+	}
 	FString Text;
 	TSharedPtr<FJsonObject> Root;
 	if (!FFileHelper::LoadFileToString(Text, *ScenesPath) || !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Root) || !Root.IsValid())
@@ -2428,6 +2455,15 @@ void ACatVerificationRunner::BuildGraphicsAuditSteps()
 						GfxLumenSettleSeconds() = FMath::Max(1.f, FCString::Atof(*C.RightChop(15)));
 						continue;
 					}
+					if (C.StartsWith(TEXT("cat.gfx.orbit ")))
+					{
+						TArray<FString> Args;
+						C.RightChop(14).ParseIntoArrayWS(Args);
+						GfxOrbit().X = Args.Num() > 0 ? FCString::Atof(*Args[0]) : 0.f;
+						GfxOrbit().Y = Args.Num() > 1 ? FMath::Max(0.02f, FCString::Atof(*Args[1])) : 0.4f;
+						GfxOrbit().Z = Args.Num() > 2 && Args[2] == TEXT("cat") ? 1.f : 0.f;
+						continue;
+					}
 					// "cat.gfx.hide <a,b,..>": hide every static mesh component whose mesh name contains one of the tokens
 					// (isolates which mesh feeds a Lumen artefact); "cat.gfx.hide" alone restores the previous set.
 					if (C.StartsWith(TEXT("cat.gfx.hide")))
@@ -2570,7 +2606,62 @@ void ACatVerificationRunner::BuildGraphicsAuditSteps()
 				}
 				const double RunFrames = (double)GFrameCounter - Metrics->GetNumberField(TEXT("capture_start_frame_") + Key);
 				const double RunTime = FPlatformTime::Seconds() - Metrics->GetNumberField(TEXT("capture_start_time_") + Key);
-				if (!GetWorld()->IsPaused())
+				const bool bOrbit = !bPT && GfxOrbit().X != 0.f;
+				if (bOrbit)
+				{
+					// start pose and pivot, once per shot: turn in place, or ("cat") the game's chase view of the cat nearest the
+					// view axis - 145 cm back, 24 cm above her, the shot's heading - held through the settle so there is no cut
+					struct FOrbit { FVector Pivot, Pos, Fwd, Up; };
+					static TMap<FString, FOrbit> Orbits;
+					if (!Orbits.Contains(Key))
+					{
+						FOrbit O{ Shot.Cam.Position, Shot.Cam.Position, Shot.Cam.Forward, Shot.Cam.Up };
+						float Best = 0.9f;
+						for (TActorIterator<ACatCharacter> It(GetWorld()); It && GfxOrbit().Z > 0.f; ++It)
+						{
+							const FVector To = It->GetActorLocation() - Shot.Cam.Position;
+							const float Cos = FVector::DotProduct(To.GetSafeNormal(), Shot.Cam.Forward);
+							if (Cos > Best)
+							{
+								Best = Cos;
+								O.Pivot = It->GetActorLocation() + FVector(0, 0, 24.f);
+								const FVector H = FVector(To.X, To.Y, 0.f).GetSafeNormal();
+								O.Pos = O.Pivot - H * 145.f;
+								O.Fwd = H;
+								O.Up = FVector::UpVector;
+							}
+						}
+						Orbits.Add(Key, O);
+						if (GfxOrbit().Z > 0.f)
+						{
+							ShotCamera->GetCameraComponent()->SetFieldOfView(68.f);
+						}
+					}
+					const FOrbit& O = Orbits[Key];
+					const FString StartField = TEXT("orbit_start_") + Key;
+					if (!Metrics->HasField(StartField))
+					{
+						OrbitCamera(ShotCamera, O.Pos, O.Fwd, O.Up, O.Pivot, 0.f);
+						if (RunFrames < 22.5 * GfxLumenSettleSeconds() || RunTime < GfxLumenSettleSeconds())
+						{
+							return false;
+						}
+						Metrics->SetNumberField(StartField, FPlatformTime::Seconds());
+					}
+					const double OT = FPlatformTime::Seconds() - Metrics->GetNumberField(StartField);
+					const float Deg = GfxOrbit().X * (float)OT;
+					OrbitCamera(ShotCamera, O.Pos, O.Fwd, O.Up, O.Pivot, Deg);
+					if (OT < GfxOrbit().Y && !bShotRequested)
+					{
+						return false;
+					}
+					if (!bShotRequested)
+					{
+						UE_LOG(LogCatVerify, Display, TEXT("CATSIM_VERIFY gfx orbit %s: %.0f deg/s, %.2f s, %.1f deg"),
+							*Key, GfxOrbit().X, OT, Deg);
+					}
+				}
+				else if (!GetWorld()->IsPaused())
 				{
 					if (bPT ? RunFrames >= 3.0 : (RunFrames >= 22.5 * GfxLumenSettleSeconds() && RunTime >= GfxLumenSettleSeconds()))
 					{
@@ -2589,14 +2680,14 @@ void ACatVerificationRunner::BuildGraphicsAuditSteps()
 					}
 					return false;
 				}
-				if (ShaderJobsPending())
+				if (!bOrbit && ShaderJobsPending())
 				{
 					Restart();
 					return false;
 				}
 				const int32 PTSamples = bPT ? PathTracerSamples() : -1;
 				const bool bPTConverged = PTSamples < 0 ? RunFrames >= CaptureSPP + 12 : PTSamples >= CaptureSPP;
-				const bool bReady = bPT ? (bPTConverged && RunTime > 1.5 && RunFrames > 8) : (RunTime > 3.0 && RunFrames > 30);
+				const bool bReady = bOrbit || (bPT ? (bPTConverged && RunTime > 1.5 && RunFrames > 8) : (RunTime > 3.0 && RunFrames > 30));
 				if (!bReady)
 				{
 					return false;

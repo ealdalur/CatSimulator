@@ -8,6 +8,8 @@
 
 class USkeletalMesh;
 class UAnimSequence;
+class UGroomAsset;
+class UGroomBindingAsset;
 
 UCLASS(BlueprintType)
 class CATSIMULATOR_API UCatProfileDataAsset : public UPrimaryDataAsset
@@ -23,6 +25,19 @@ public:
 	/** Swappable: point this at a higher-poly mesh or a Groom-ready mesh with zero gameplay changes. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Cat")
 	TSoftObjectPtr<USkeletalMesh> Mesh;
+
+	/** Optional strand fur (Unreal Groom) and its binding to Mesh, from Models/Cats/<cat>.fur (tools/cats/groom.py).
+	 *  Empty = the mesh alone. Filled by tools/ue_build_world.py. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Cat|Look")
+	TSoftObjectPtr<UGroomAsset> Fur;
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Cat|Look")
+	TSoftObjectPtr<UGroomBindingAsset> FurBinding;
+
+	/** The mesh carries shell fur (tools/cats/shells.py): the real-time modes soften it with the fur filter (the mesh
+	 *  writes custom depth). Set by tools/ue_build_world.py from the mesh's materials. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Cat|Look")
+	bool bShellFur = false;
 
 	/** Clip name (ECatClip as string) -> sequence. Filled by tools/ue_build_world.py. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Cat|Animation")

@@ -31,9 +31,22 @@
 #include "Materials/MaterialExpressionPixelNormalWS.h"
 #include "Materials/MaterialExpressionPathTracingQualitySwitch.h"
 #include "Materials/MaterialExpressionPathTracingRayTypeSwitch.h"
+#include "Materials/MaterialExpressionRayTracingQualitySwitch.h"
+#include "Materials/MaterialExpressionShadowReplace.h"
+#include "Materials/MaterialExpressionTwoSidedSign.h"
+#include "Materials/MaterialExpressionVertexColor.h"
+#include "Materials/MaterialExpressionHairAttributes.h"
+#include "GroomAsset.h"
+#include "GroomBindingAsset.h"
+#include "GroomBlueprintLibrary.h"
+#include "GroomImportOptions.h"
+#include "HairDescription.h"
+#include "HairStrandsImporter.h"
+#include "Misc/FileHelper.h"
 #include "Engine/TextureCube.h"
 #include "Materials/MaterialExpressionThinTranslucentMaterialOutput.h"
 #include "Materials/MaterialExpressionTextureCoordinate.h"
+#include "Materials/MaterialExpressionPixelDepth.h"
 #include "Materials/MaterialExpressionTime.h"
 #include "Materials/MaterialExpressionSceneTexture.h"
 #include "Materials/MaterialExpressionTextureObjectParameter.h"
@@ -41,6 +54,8 @@
 #include "Materials/MaterialExpressionWorldPosition.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/SkeletalMesh.h"
+#include "Rendering/SkeletalMeshModel.h"
+#include "Rendering/SkeletalMeshLODModel.h"
 #include "Animation/AnimSequence.h"
 #include "ReferenceSkeleton.h"
 #include "CatProfileDataAsset.h"
@@ -58,6 +73,10 @@ DEFINE_LOG_CATEGORY_STATIC(LogCatEditor, Log, All);
 
 namespace
 {
+	// The shell fur's GBuffer tag: M_CatFurShell writes the cloth amount CatFurTag / 255 (CustomData.a is 8 bit), which no
+	// other material uses, and M_CatFurDenoise filters exactly those pixels.
+	constexpr float CatFurTag = 153.f;
+
 	template <class T>
 	T* NewExpr(UMaterial* M, int32 X, int32 Y)
 	{
@@ -538,6 +557,301 @@ UMaterial* UCatEditorLibrary::BuildMasterMaterial(ECatMasterMaterial Kind, const
 		Connect(ScalarParam(M, TEXT("Cloth"), 0.65f, -300, 560), MP_CustomData0);
 		break;
 	}
+	case ECatMasterMaterial::CatFurCards:
+	{
+		// Fur cards: strand clumps cut out of BaseColorTex.A, lying on a long coat (glTF alphaMode BLEND/MASK).
+		// * TwoSidedFoliage: light reaching a card from the far side passes through it (Translucency), as it does
+		//   through real long hair - without it a plume seen against the light reads rust-dark. The coat's Cloth fuzz
+		//   (base whitened by FuzzWhiten x Cloth) is folded into the base colour, so cards match the coat under them.
+		// * Both faces shade with the vertex normal, which the GLB sets to the coat normal under each card vertex:
+		//   Normal = (0, 0, TwoSidedSign) undoes the back-face flip, so neither face of a card goes dark.
+		// * Masked with a per-pixel temporal dither on the alpha: soft strand edges once TSR resolves them.
+		// * No shadow casting (shadow maps, ray-traced shadows, path-tracer shadow rays): card-on-card shadows read
+		//   as shingles; the coat under the cards casts the cat's shadow.
+		M->SetShadingModel(MSM_TwoSidedFoliage);
+		M->TwoSided = true;
+		M->BlendMode = BLEND_Masked;
+		M->OpacityMaskClipValue = 0.5f;
+		M->SetUsageByFlag(MATUSAGE_SkeletalMesh, true);
+		UMaterialExpressionTextureSampleParameter2D* Tex = TexParam(M, TEXT("BaseColorTex"), false, -1200, -200);
+		UMaterialExpressionVectorParameter* Tint = VectorParam(M, TEXT("BaseColorTint"), FLinearColor::White, -1200, 40);
+		UMaterialExpressionVertexColor* VC = NewExpr<UMaterialExpressionVertexColor>(M, -1400, 160);
+		// Interchange's glTF parser pre-decodes COLOR_0 (SRGBToLinear, expecting the static-mesh build's sRGB
+		// encode), but the skeletal-mesh build keeps the decoded value: re-encode so the card gets the glTF's
+		// linear colour back (VertexColorSRGB 0 = use the vertex colour as stored).
+		UMaterialExpression* VCLin = Custom(M,
+			TEXT("float3 c = saturate(C);\n")
+			TEXT("float3 e = lerp(12.92 * c, 1.055 * pow(c, 1.0 / 2.4) - 0.055, step(0.0031308, c));\n")
+			TEXT("return lerp(c, e, K);"), CMOT_Float3,
+			{ { TEXT("C"), VC }, { TEXT("K"), ScalarParam(M, TEXT("VertexColorSRGB"), 1.f, -1400, 240) } }, -1150, 160);
+		UMaterialExpression* Raw = Mul(M, Mul(M, Tex, Tint, -900, -120), VCLin, -700, -80);
+		UMaterialExpression* Base = Custom(M, TEXT("return lerp(B, float3(1.0, 0.97, 0.92), W * C);"), CMOT_Float3,
+			{ { TEXT("B"), Raw }, { TEXT("W"), ScalarParam(M, TEXT("FuzzWhiten"), 0.25f, -760, 420) },
+			  { TEXT("C"), ScalarParam(M, TEXT("Cloth"), 0.65f, -760, 500) } }, -500, -80);
+		Connect(Base, MP_BaseColor);
+		Connect(Mul(M, Base, ScalarParam(M, TEXT("Translucency"), 0.6f, -760, 300), -500, 300), MP_SubsurfaceColor);
+		Connect(ScalarParam(M, TEXT("Roughness"), 0.74f, -500, 0), MP_Roughness);
+		Connect(ScalarParam(M, TEXT("Specular"), 0.18f, -500, 80), MP_Specular);
+		UMaterialExpressionTwoSidedSign* Sign = NewExpr<UMaterialExpressionTwoSidedSign>(M, -900, 420);
+		Connect(Custom(M, TEXT("return float3(0.0, 0.0, S);"), CMOT_Float3, { { TEXT("S"), Sign } }, -600, 420), MP_Normal);
+		UMaterialExpressionCustom* Alpha = Custom(M,
+			TEXT("float n = InterleavedGradientNoise(Parameters.SvPosition.xy, View.StateFrameIndexMod8);\n")
+			TEXT("return saturate(A * TA * K + (n - 0.5) * D);"), CMOT_Float1,
+			{ { TEXT("A"), Tex }, { TEXT("TA"), Tint },
+			  { TEXT("K"), ScalarParam(M, TEXT("AlphaScale"), 1.4f, -1200, 560) },
+			  { TEXT("D"), ScalarParam(M, TEXT("AlphaDither"), 0.5f, -1200, 640) } }, -800, 600);
+		WireOutput(Alpha, 0, TEXT("A"));
+		WireOutput(Alpha, 1, TEXT("A"));
+		UMaterialExpression* Zero = Scalar(M, 0.f, -800, 760);
+		UMaterialExpressionShadowReplace* NoShadowMap = NewExpr<UMaterialExpressionShadowReplace>(M, -500, 600);
+		NoShadowMap->Default.Connect(0, Alpha);
+		NoShadowMap->Shadow.Connect(0, Zero);
+		UMaterialExpressionRayTracingQualitySwitch* NoRtShadow = NewExpr<UMaterialExpressionRayTracingQualitySwitch>(M, -350, 600);
+		NoRtShadow->Normal.Connect(0, NoShadowMap);
+		NoRtShadow->RayTraced.Connect(0, Zero);
+		// path tracer: its own branch (it runs as ray tracing, so the switch above would hide the cards from camera rays)
+		UMaterialExpressionPathTracingRayTypeSwitch* PT = NewExpr<UMaterialExpressionPathTracingRayTypeSwitch>(M, -350, 760);
+		PT->Main.Connect(0, Alpha);
+		PT->IndirectSpecular.Connect(0, Alpha);
+		PT->IndirectDiffuse.Connect(0, Alpha);
+		PT->IndirectVolume.Connect(0, Alpha);
+		PT->Shadow.Connect(0, Zero);
+		UMaterialExpressionPathTracingQualitySwitch* Q = NewExpr<UMaterialExpressionPathTracingQualitySwitch>(M, -150, 640);
+		Q->Normal.Connect(0, NoRtShadow);
+		Q->PathTraced.Connect(0, PT);
+		Connect(Q, MP_OpacityMask);
+		break;
+	}
+	case ECatMasterMaterial::CatFurStrands:
+	{
+		// Strand fur from tools/cats/groom.py: the Hair shading model (Marschner R / TT / TRT lobes, Scatter = the
+		// multiple scattering of light-coloured fur, Backlit = light through the fur seen against the light); pins:
+		// Metallic = Scatter, CustomData0 = Backlit. Colour = the groom's per-vertex colour (the coat albedo under the
+		// root, darker root / paler tip) x BaseColorTint, mapped per renderer toward the reference photos' apricot:
+		// * path tracer: full multiple scattering between hairs washes a mid colour out to cream, so the colour is
+		//   saturated (PTSaturation) and darkened (PTGain) before the BSDF turns it into absorption;
+		// * raster (Lumen, with the uniform sky-lighting integration the graphics subsystem sets): close to the path
+		//   tracer mapping, deepened (pow(c, RasterGamma > 1) x RasterGain): the real-time multiple-scattering estimate
+		//   washes a light colour out to cream more than the path tracer does.
+		//   Saturation stays moderate: pushed further it clips the apricot's blue to 0 and the fur goes olive under the
+		//   room's teal bounce light.
+		M->SetShadingModel(MSM_Hair);
+		M->SetUsageByFlag(MATUSAGE_HairStrands, true);
+		UMaterialExpressionHairAttributes* HA = NewExpr<UMaterialExpressionHairAttributes>(M, -1500, 0);
+		UMaterialExpressionVectorParameter* Tint = VectorParam(M, TEXT("BaseColorTint"), FLinearColor::White, -1500, 260);
+		const TCHAR* SatCode =
+			TEXT("float3 c = C * T;\n")
+			TEXT("float l = dot(c, float3(0.2126, 0.7152, 0.0722));\n")
+			TEXT("c = max(lerp(l.xxx, c, S), 0.0);\n");
+		// raster also compresses the coat's stripe contrast (luminance toward RasterMidLuma, hue kept): the real-time
+		// BSDF's absorption turns a modestly darker tabby stripe near black
+		UMaterialExpressionCustom* RasterBase = Custom(M, FString(SatCode) +
+			TEXT("float lc = max(dot(c, float3(0.2126, 0.7152, 0.0722)), 1e-4);\n")
+			TEXT("c *= lerp(Lm, lc, K) / lc;\n")
+			TEXT("return saturate(pow(c, Gm) * G);"), CMOT_Float3,
+			{ { TEXT("C"), HA }, { TEXT("T"), Tint },
+			  { TEXT("S"), ScalarParam(M, TEXT("RasterSaturation"), 1.2f, -1500, 400) },
+			  { TEXT("K"), ScalarParam(M, TEXT("RasterContrast"), 0.8f, -1700, 400) },
+			  { TEXT("Lm"), ScalarParam(M, TEXT("RasterMidLuma"), 0.38f, -1700, 480) },
+			  { TEXT("Gm"), ScalarParam(M, TEXT("RasterGamma"), 1.25f, -1500, 480) },
+			  { TEXT("G"), ScalarParam(M, TEXT("RasterGain"), 0.75f, -1500, 560) } }, -900, -60);
+		WireOutput(RasterBase, 0, TEXT("BaseColor"));
+		UMaterialExpressionCustom* PTBase = Custom(M, FString(SatCode) + TEXT("return saturate(c * G);"), CMOT_Float3,
+			{ { TEXT("C"), HA }, { TEXT("T"), Tint },
+			  { TEXT("S"), ScalarParam(M, TEXT("PTSaturation"), 1.3f, -1500, 680) },
+			  { TEXT("G"), ScalarParam(M, TEXT("PTGain"), 0.9f, -1500, 760) } }, -900, 160);
+		WireOutput(PTBase, 0, TEXT("BaseColor"));
+		UMaterialExpressionPathTracingQualitySwitch* Q = NewExpr<UMaterialExpressionPathTracingQualitySwitch>(M, -500, 0);
+		Q->Normal.Connect(0, RasterBase);
+		Q->PathTraced.Connect(0, PTBase);
+		Connect(Q, MP_BaseColor);
+		Connect(ScalarParam(M, TEXT("Scatter"), 1.0f, -500, 160), MP_Metallic);
+		Connect(ScalarParam(M, TEXT("Specular"), 0.15f, -500, 240), MP_Specular);
+		Connect(ScalarParam(M, TEXT("Roughness"), 0.55f, -500, 320), MP_Roughness);
+		Connect(ScalarParam(M, TEXT("Backlit"), 0.7f, -500, 400), MP_CustomData0);
+		break;
+	}
+	case ECatMasterMaterial::CatFurDenoise:
+	{
+		// The cat's shell fur (M_CatFurShell) is alpha-tested layers whose clump edges crawl and sparkle as the cat or
+		// the camera moves, which TSR alone cannot settle. Filter it before the temporal pass, as the denoisers behind
+		// Lumen's own GI do: a depth-aware 5x5 Gaussian over the fur pixels only. The shells tag themselves in the GBuffer
+		// with no extra pass (a custom-depth pass over all the layers cost ~1.5 ms): shading model Cloth with the cloth
+		// amount exactly FurTag/255 (CustomData.a, 8 bit), a value no other material uses. Neighbours that are not fur or
+		// sit at another depth (the silhouette, the floor behind) get no weight. The graphics subsystem adds it in the Lumen
+		// mode only. SceneTextureLookup returns the pre-exposed colour and the post-process output is taken as absolute
+		// (x PreExposure), hence OneOverPreExposure.
+		M->MaterialDomain = MD_PostProcess;
+		M->BlendableLocation = BL_SceneColorBeforeDOF;
+		M->SetShadingModel(MSM_Unlit);
+		UMaterialExpressionSceneTexture* Col = NewExpr<UMaterialExpressionSceneTexture>(M, -1100, -200);
+		Col->SceneTextureId = PPI_PostProcessInput0;
+		UMaterialExpressionSceneTexture* SDepth = NewExpr<UMaterialExpressionSceneTexture>(M, -1100, 0);
+		SDepth->SceneTextureId = PPI_SceneDepth;
+		UMaterialExpressionSceneTexture* SModel = NewExpr<UMaterialExpressionSceneTexture>(M, -1100, 150);
+		SModel->SceneTextureId = PPI_ShadingModelID;
+		UMaterialExpressionSceneTexture* STag = NewExpr<UMaterialExpressionSceneTexture>(M, -1100, 300);
+		STag->SceneTextureId = PPI_Opacity;
+		const FString Code = TEXT(
+			"float2 uvC = GetDefaultSceneTextureUV(Parameters, 14);\n"
+			"float2 uvD = GetDefaultSceneTextureUV(Parameters, 1);\n"
+			"float2 tC = GetSceneTextureViewSize(14).zw;\n"
+			"float2 tD = GetSceneTextureViewSize(1).zw;\n"
+			"float3 c0 = SceneTextureLookup(uvC, 14, false).rgb;\n"
+			"float sd0 = SceneTextureLookup(uvD, 1, false).r;\n"
+			"bool fur = (uint)round(SceneTextureLookup(uvD, 23, false).r) == SHADINGMODELID_CLOTH && abs(SceneTextureLookup(uvD, 10, false).r * 255.0 - FurTag) < 0.5;\n"
+			"if (Debug > 0.5) return (fur ? float3(0, 1, 0) : c0) * ResolvedView.OneOverPreExposure;\n"
+			"if (Strength <= 0.0 || !fur) return c0 * ResolvedView.OneOverPreExposure;\n"
+			"float tol = 1.0 + DepthTol * sd0;\n"
+			"float inv2s2 = 1.0 / (2.0 * Sigma * Sigma);\n"
+			"float3 acc = c0;\n"
+			"float ws = 1.0;\n"
+			"[unroll] for (int y = -2; y <= 2; y++)\n"
+			"[unroll] for (int x = -2; x <= 2; x++)\n"
+			"{\n"
+			"  if (x == 0 && y == 0) continue;\n"
+			"  float2 o = float2(x, y);\n"
+			"  float2 u = uvD + o * tD;\n"
+			"  bool f = (uint)round(SceneTextureLookup(u, 23, false).r) == SHADINGMODELID_CLOTH && abs(SceneTextureLookup(u, 10, false).r * 255.0 - FurTag) < 0.5;\n"
+			"  float w = f ? exp(-dot(o, o) * inv2s2) * saturate(1.0 - abs(SceneTextureLookup(u, 1, false).r - sd0) / tol) : 0.0;\n"
+			"  acc += SceneTextureLookup(uvC + o * tC, 14, false).rgb * w;\n"
+			"  ws += w;\n"
+			"}\n"
+			"return lerp(c0, acc / ws, Strength) * ResolvedView.OneOverPreExposure;");
+		UMaterialExpressionCustom* E = Custom(M, Code, CMOT_Float3,
+			{ { TEXT("Col"), Col }, { TEXT("SDepth"), SDepth }, { TEXT("SModel"), SModel }, { TEXT("STag"), STag },
+			  { TEXT("Strength"), ScalarParam(M, TEXT("Strength"), 1.f, -1100, 400) },
+			  { TEXT("Sigma"), ScalarParam(M, TEXT("Sigma"), 1.2f, -1100, 480) },
+			  { TEXT("DepthTol"), ScalarParam(M, TEXT("DepthTol"), 0.01f, -1100, 560) },
+			  // the 8-bit cloth amount M_CatFurShell writes (CatFurTag)
+			  { TEXT("FurTag"), ScalarParam(M, TEXT("FurTag"), CatFurTag, -1100, 640) },
+			  // Debug 1: fur pixels green (-CatFurDenoiseDebug)
+			  { TEXT("Debug"), ScalarParam(M, TEXT("Debug"), 0.f, -1100, 720) } }, -600, 0);
+		Connect(E, MP_EmissiveColor);
+		break;
+	}
+	case ECatMasterMaterial::CatFurShell:
+	{
+		// Shell fur (tools/cats/shells.py): each layer is a skinned copy of the coat, offset along the way the fur lies;
+		// this draws the cross-sections of soft fur clumps on it, at two scales (fine clumps of CellSize and tufts of
+		// CellSize x TuftScale). A clump = the nearest jittered point of a 3D grid of cells over the hair's ROOT
+		// position (UV1 = root x, y; UV2 = root z, 1 - layer height h: glTF flips V), so the pattern keeps one size over
+		// the whole body, lines up through the layers and moves with the skin.
+		// Each clump has its own length and thickness and tapers to its tip; edges are anti-aliased over the pixel
+		// footprint. Nothing is random per frame (no temporal dither): no grain under TSR, nothing to shimmer.
+		// Distance (pixel footprint from the depth, not from derivatives, which explode at the silhouette): each scale
+		// fades out once its clumps span less than a few pixels - the tufts keep a fluffy outline across a room - and
+		// past the tufts the layers turn solid up to Cover, a soft coat.
+		// Colour = the coat texture, stripes softened (Contrast toward MidLuma) and a touch more saturated, a little
+		// darker at the root, paler at the tip. Cloth shading like the coat under it (its sheen = the fur's scatter).
+		// Layer 0 (h = 0, the slot shells.py names Mat_FurBase) is the furred coat itself, solid: the gaps between the
+		// clumps show the fur's own root colour rather than the plain coat's, which read as pale dabs. The path tracer
+		// wears strand fur over it (the shell layers are hidden from ray tracing), so there it keeps the coat's colour.
+		M->SetShadingModel(MSM_Cloth);
+		M->BlendMode = BLEND_Masked;
+		M->OpacityMaskClipValue = 0.5f;
+		M->SetUsageByFlag(MATUSAGE_SkeletalMesh, true);
+		UMaterialExpressionTextureSampleParameter2D* Tex = TexParam(M, TEXT("BaseColorTex"), false, -1400, -200);
+		UMaterialExpressionVectorParameter* Tint = VectorParam(M, TEXT("BaseColorTint"), FLinearColor::White, -1400, 40);
+		UMaterialExpressionTextureCoordinate* UV1 = NewExpr<UMaterialExpressionTextureCoordinate>(M, -1400, 160);
+		UV1->CoordinateIndex = 1;
+		UMaterialExpressionTextureCoordinate* UV2 = NewExpr<UMaterialExpressionTextureCoordinate>(M, -1400, 240);
+		UV2->CoordinateIndex = 2;
+		UMaterialExpressionPixelDepth* Depth = NewExpr<UMaterialExpressionPixelDepth>(M, -1400, 300);
+		const FString Code = TEXT(
+			"float h = 1.0 - ZH.y;\n"
+			"float3 rw = float3(XY.x, XY.y, ZH.x);\n"
+			"float pxm = Dep * 0.02 / (ResolvedView.ViewToClip[1][1] * ResolvedView.ViewSizeAndInvSize.y);\n"
+			"float a = 0.0;\n"
+			"float3 bv = 0.5;\n"
+			"float t = 0.0;\n"
+			"float lodC = 0.0;\n"
+			"[unroll] for (int oct = 0; oct < 2; oct++)\n"
+			"{\n"
+			"  float cs = oct == 0 ? Cell : Cell * Coarse;\n"
+			"  float3 rp = rw / cs + oct * 17.31;\n"
+			"  float fpd = pxm / cs;\n"
+			"  float3 fw3 = abs(ddx(rp)) + abs(ddy(rp));\n"
+			"  float fp = clamp(length(fw3) * 0.7, fpd * 0.5, fpd * 2.0) + 1e-4;\n"
+			"  float3 ci = floor(rp);\n"
+			"  float3 o = -step(rp - ci, 0.5);\n"
+			"  float bd = 1e9;\n"
+			"  float3 br = 0;\n"
+			"  [unroll] for (int k = 0; k < 8; k++)\n"
+			"  {\n"
+			"    float3 c = ci + o + float3(k & 1, (k >> 1) & 1, (k >> 2) & 1);\n"
+			"    uint3 v = asuint(int3(c) + 1048576);\n"
+			"    v = v * 1664525u + 1013904223u;\n"
+			"    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;\n"
+			"    v ^= v >> 16u;\n"
+			"    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;\n"
+			"    float3 r = float3(v) * (1.0 / 4294967296.0);\n"
+			"    float d = length(rp - (c + 0.5 + (r - 0.5) * Jitter));\n"
+			"    if (d < bd) { bd = d; br = r; }\n"
+			"  }\n"
+			"  float lf = lerp(LenMin, 1.0, frac(br.x * 17.13 + br.y * 3.71));\n"
+			"  float th = lerp(0.8, 1.2, frac(br.y * 11.71 + br.z * 5.37));\n"
+			"  float to = saturate(h / lf);\n"
+			"  float rad = h <= lf ? (oct == 0 ? Radius : CoarseRadius) * th * pow(saturate(1.0 - to), Taper) : 0.0;\n"
+			"  float vis = 1.0 - saturate((fpd - LodStart) / max(LodEnd - LodStart, 1e-3));\n"
+			"  float ao = saturate((rad - bd) / fp + 0.5) * vis;\n"
+			"  if (ao > a) { a = ao; bv = br; t = to; }\n"
+			"  if (oct == 1) { lodC = 1.0 - vis; }\n"
+			"}\n"
+			"a = lerp(a, h <= Cover ? 1.0 : 0.0, lodC);\n"
+			"if (h < 1e-3) a = 1.0;\n"
+			"float3 b = Base * Gain;\n"
+			"float l = max(dot(b, float3(0.2126, 0.7152, 0.0722)), 1e-4);\n"
+			"b = max(lerp(l.xxx, b, Sat), 0.0);\n"
+			"b *= lerp(Mid, l, Contrast) / l;\n"
+			"float shade = lerp(RootDark, 1.0, saturate(h));\n"
+			"float var = 1.0 + (frac(bv.z * 13.13 + bv.x * 2.93) - 0.5) * 2.0 * Vary * (1.0 - lodC);\n"
+			"float3 col = lerp(b * shade, Cream, TipPale * smoothstep(0.55, 1.0, t)) * var;\n"
+			"return float4(saturate(col), a);");
+		UMaterialExpressionCustom* E = Custom(M, Code, CMOT_Float4,
+			{ { TEXT("XY"), UV1 }, { TEXT("ZH"), UV2 }, { TEXT("Dep"), Depth }, { TEXT("Base"), Mul(M, Tex, Tint, -1150, -120) },
+			  { TEXT("Cell"), ScalarParam(M, TEXT("CellSize"), 0.003f, -1400, 320) },
+			  { TEXT("Radius"), ScalarParam(M, TEXT("StrandRadius"), 0.45f, -1400, 400) },
+			  { TEXT("Coarse"), ScalarParam(M, TEXT("TuftScale"), 2.6f, -1600, 400) },
+			  { TEXT("CoarseRadius"), ScalarParam(M, TEXT("TuftRadius"), 0.38f, -1600, 480) },
+			  { TEXT("Jitter"), ScalarParam(M, TEXT("Jitter"), 0.8f, -1400, 480) },
+			  { TEXT("LenMin"), ScalarParam(M, TEXT("LengthMin"), 0.7f, -1400, 560) },
+			  { TEXT("Taper"), ScalarParam(M, TEXT("Taper"), 0.4f, -1400, 640) },
+			  { TEXT("LodStart"), ScalarParam(M, TEXT("LodStart"), 0.3f, -1400, 720) },
+			  { TEXT("LodEnd"), ScalarParam(M, TEXT("LodEnd"), 0.6f, -1400, 800) },
+			  { TEXT("Cover"), ScalarParam(M, TEXT("Cover"), 0.6f, -1400, 880) },
+			  { TEXT("RootDark"), ScalarParam(M, TEXT("RootDark"), 0.93f, -1400, 960) },
+			  { TEXT("TipPale"), ScalarParam(M, TEXT("TipPale"), 0.05f, -1400, 1040) },
+			  { TEXT("Vary"), ScalarParam(M, TEXT("Vary"), 0.04f, -1400, 1120) },
+			  { TEXT("Sat"), ScalarParam(M, TEXT("Saturation"), 1.45f, -1600, 1120) },
+			  { TEXT("Gain"), ScalarParam(M, TEXT("Gain"), 0.7f, -1600, 1040) },
+			  { TEXT("Contrast"), ScalarParam(M, TEXT("StripeContrast"), 0.8f, -1600, 1200) },
+			  { TEXT("Mid"), ScalarParam(M, TEXT("MidLuma"), 0.4f, -1600, 1280) },
+			  { TEXT("Cream"), VectorParam(M, TEXT("TipColor"), FLinearColor(0.89f, 0.73f, 0.53f), -1400, 1200) } }, -800, 0);
+		UMaterialExpressionCustom* Col = Custom(M, TEXT("return C.rgb;"), CMOT_Float3, { { TEXT("C"), E } }, -500, -40);
+		UMaterialExpressionPathTracingQualitySwitch* PtCol = NewExpr<UMaterialExpressionPathTracingQualitySwitch>(M, -300, -40);
+		PtCol->Normal.Connect(0, Col);
+		PtCol->PathTraced.Connect(0, Mul(M, Tex, Tint, -500, -120));
+		Connect(PtCol, MP_BaseColor);
+		Connect(Custom(M, TEXT("return C.a;"), CMOT_Float1, { { TEXT("C"), E } }, -500, 200), MP_OpacityMask);
+		Connect(Custom(M, TEXT("return lerp(C, float3(1.0, 0.97, 0.92), W);"), CMOT_Float3,
+			{ { TEXT("C"), Col }, { TEXT("W"), ScalarParam(M, TEXT("FuzzWhiten"), 0.25f, -800, 420) } }, -500, 280), MP_SubsurfaceColor);
+		// cloth amount 0.6 = exactly CatFurTag / 255: the fur filter's tag (a constant, not a parameter, so it cannot drift)
+		Connect(Scalar(M, CatFurTag / 255.f, -500, 340), MP_CustomData0);
+		Connect(Custom(M, TEXT("return lerp(A, 1.0, saturate(1.0 - Z.y));"), CMOT_Float1,
+			{ { TEXT("Z"), UV2 }, { TEXT("A"), ScalarParam(M, TEXT("RootAO"), 0.9f, -800, 500) } }, -500, 400), MP_AmbientOcclusion);
+		Connect(ScalarParam(M, TEXT("Roughness"), 0.8f, -500, 460), MP_Roughness);
+		Connect(ScalarParam(M, TEXT("Specular"), 0.3f, -500, 520), MP_Specular);
+		// Lumen's short-range AO searches the depth buffer for occluders, and to it the layers are steps: the clumps'
+		// gaps read as deep crevices and go brown. Each layer writes its depth pushed back toward the skin by DepthPush
+		// x its height off the skin (UV3.x, m -> cm), so the search sees a nearly smooth coat; below 1 no layer can go
+		// behind the skin, and the layers keep their order.
+		UMaterialExpressionTextureCoordinate* UV3 = NewExpr<UMaterialExpressionTextureCoordinate>(M, -800, 600);
+		UV3->CoordinateIndex = 3;
+		Connect(Custom(M, TEXT("return P * H.x * 100.0;"), CMOT_Float1,
+			{ { TEXT("H"), UV3 }, { TEXT("P"), ScalarParam(M, TEXT("DepthPush"), 0.8f, -800, 680) } }, -500, 600), MP_PixelDepthOffset);
+		break;
+	}
 	case ECatMasterMaterial::CatCoatSpecular:
 	{
 		M->SetUsageByFlag(MATUSAGE_SkeletalMesh, true);
@@ -551,6 +865,33 @@ UMaterial* UCatEditorLibrary::BuildMasterMaterial(ECatMasterMaterial Kind, const
 		TexturedInputs(M, 0.08f, 0.5f);
 		Connect(ScalarParam(M, TEXT("ClearCoat"), 0.35f, -300, 420), MP_CustomData0);
 		Connect(ScalarParam(M, TEXT("ClearCoatRoughness"), 0.03f, -300, 500), MP_CustomData1);
+		// Catchlight (raster only): the path tracer's eyes mirror the window or a lamp as a bright point; Lumen's denoised
+		// reflections lose a highlight that small on a 2 cm eyeball, and without it the eye reads flat ("dead"). Like
+		// character renderers do, a soft glint from a virtual light just above the camera: where the eye's mirror direction
+		// meets that light, emissive at CatchlightLevel x the frame's exposure scale (so it shows the same in a sunlit room
+		// and a dim one). The path tracer keeps its real reflections.
+		{
+			UMaterialExpressionPixelNormalWS* N = NewExpr<UMaterialExpressionPixelNormalWS>(M, -1100, 640);
+			UMaterialExpressionCameraVectorWS* V = NewExpr<UMaterialExpressionCameraVectorWS>(M, -1100, 720);
+			UMaterialExpressionEyeAdaptation* EA = NewExpr<UMaterialExpressionEyeAdaptation>(M, -1100, 800);
+			UMaterialExpressionCustom* Glint = Custom(M,
+				TEXT("float3 r = reflect(-V, normalize(N));\n")
+				TEXT("float3 up = normalize(ResolvedView.ViewToTranslatedWorld[1].xyz);\n")
+				TEXT("float3 rt = normalize(ResolvedView.ViewToTranslatedWorld[0].xyz);\n")
+				TEXT("float3 l = normalize(V + Up * up + Side * rt);\n")
+				TEXT("float c = cos(radians(Size));\n")
+				TEXT("float s = smoothstep(c, lerp(c, 1.0, 0.45), dot(r, l));\n")
+				TEXT("return Level * s / max(EA, 1e-6);"), CMOT_Float1,
+				{ { TEXT("N"), N }, { TEXT("V"), V }, { TEXT("EA"), EA },
+				  { TEXT("Level"), ScalarParam(M, TEXT("CatchlightLevel"), 0.55f, -1100, 880) },
+				  { TEXT("Size"), ScalarParam(M, TEXT("CatchlightSize"), 12.f, -1100, 960) },
+				  { TEXT("Up"), ScalarParam(M, TEXT("CatchlightUp"), 0.5f, -1100, 1040) },
+				  { TEXT("Side"), ScalarParam(M, TEXT("CatchlightSide"), 0.3f, -1100, 1120) } }, -700, 760);
+			UMaterialExpressionPathTracingQualitySwitch* Q = NewExpr<UMaterialExpressionPathTracingQualitySwitch>(M, -400, 760);
+			Q->Normal.Connect(0, Glint);
+			Q->PathTraced.Connect(0, Scalar(M, 0.f, -700, 900));
+			Connect(Q, MP_EmissiveColor);
+		}
 		break;
 	}
 	case ECatMasterMaterial::VehiclePaint:
@@ -1326,6 +1667,133 @@ FString UCatEditorLibrary::SetSimpleCollision(UStaticMesh* Mesh, bool bConvex, i
 	return FString::Printf(TEXT("convex=%d box=%d excluded_sections=%d"), BS->AggGeom.ConvexElems.Num(), BS->AggGeom.BoxElems.Num(), ExcludedGroups);
 }
 
+UGroomAsset* UCatEditorLibrary::ImportCatFur(const FString& FurFile, const FString& AssetPath, UMaterialInterface* Material)
+{
+	TArray<uint8> Bytes;
+	if (!FFileHelper::LoadFileToArray(Bytes, *FurFile) || Bytes.Num() < 16 || FMemory::Memcmp(Bytes.GetData(), "CATFUR01", 8) != 0)
+	{
+		UE_LOG(LogCatEditor, Error, TEXT("ImportCatFur: %s is not a CATFUR01 file"), *FurFile);
+		return nullptr;
+	}
+	uint32 NumCurves = 0, NumPoints = 0;
+	FMemory::Memcpy(&NumCurves, Bytes.GetData() + 8, 4);
+	FMemory::Memcpy(&NumPoints, Bytes.GetData() + 12, 4);
+	const int64 Expected = 16 + int64(NumCurves) * (4 + 8 + 4) + int64(NumPoints) * (12 + 4 + 12);
+	if (NumCurves == 0 || Bytes.Num() != Expected)
+	{
+		UE_LOG(LogCatEditor, Error, TEXT("ImportCatFur: %s has %d bytes, expected %lld for %u curves / %u points"), *FurFile, Bytes.Num(), Expected, NumCurves, NumPoints);
+		return nullptr;
+	}
+	const uint8* Cur = Bytes.GetData() + 16;
+	auto Take = [&Cur](int64 N) { const uint8* P = Cur; Cur += N; return P; };
+	const uint32* Counts = reinterpret_cast<const uint32*>(Take(4 * int64(NumCurves)));
+	const float* Pos = reinterpret_cast<const float*>(Take(12 * int64(NumPoints)));
+	const float* Width = reinterpret_cast<const float*>(Take(4 * int64(NumPoints)));
+	const float* Col = reinterpret_cast<const float*>(Take(12 * int64(NumPoints)));
+	const float* UV = reinterpret_cast<const float*>(Take(8 * int64(NumCurves)));
+	const int32* Clump = reinterpret_cast<const int32*>(Take(4 * int64(NumCurves)));
+
+	FHairDescription Desc;
+	Desc.StrandAttributes().RegisterAttribute<int>(HairAttribute::Strand::VertexCount);
+	Desc.StrandAttributes().RegisterAttribute<FVector2f>(HairAttribute::Strand::RootUV);
+	Desc.StrandAttributes().RegisterAttribute<int>(HairAttribute::Strand::ClumpID);
+	Desc.VertexAttributes().RegisterAttribute<FVector3f>(HairAttribute::Vertex::Position);
+	Desc.VertexAttributes().RegisterAttribute<float>(HairAttribute::Vertex::Width);
+	Desc.VertexAttributes().RegisterAttribute<FVector3f>(HairAttribute::Vertex::Color);
+	TStrandAttributesRef<int> SCount = Desc.StrandAttributes().GetAttributesRef<int>(HairAttribute::Strand::VertexCount);
+	TStrandAttributesRef<FVector2f> SUV = Desc.StrandAttributes().GetAttributesRef<FVector2f>(HairAttribute::Strand::RootUV);
+	TStrandAttributesRef<int> SClump = Desc.StrandAttributes().GetAttributesRef<int>(HairAttribute::Strand::ClumpID);
+	TVertexAttributesRef<FVector3f> VPos = Desc.VertexAttributes().GetAttributesRef<FVector3f>(HairAttribute::Vertex::Position);
+	TVertexAttributesRef<float> VWidth = Desc.VertexAttributes().GetAttributesRef<float>(HairAttribute::Vertex::Width);
+	TVertexAttributesRef<FVector3f> VCol = Desc.VertexAttributes().GetAttributesRef<FVector3f>(HairAttribute::Vertex::Color);
+	int64 V = 0;
+	for (uint32 C = 0; C < NumCurves; ++C)
+	{
+		const FStrandID S = Desc.AddStrand();
+		SCount[S] = int(Counts[C]);
+		SUV[S] = FVector2f(UV[2 * C], UV[2 * C + 1]);
+		SClump[S] = Clump[C];
+		for (uint32 K = 0; K < Counts[C]; ++K, ++V)
+		{
+			if (V >= int64(NumPoints))
+			{
+				UE_LOG(LogCatEditor, Error, TEXT("ImportCatFur: %s curve counts exceed %u points"), *FurFile, NumPoints);
+				return nullptr;
+			}
+			const FVertexID VID = Desc.AddVertex();
+			VPos[VID] = FVector3f(Pos[3 * V], Pos[3 * V + 1], Pos[3 * V + 2]);
+			VWidth[VID] = Width[V];
+			VCol[VID] = FVector3f(Col[3 * V], Col[3 * V + 1], Col[3 * V + 2]);
+		}
+	}
+
+	FString Name;
+	UPackage* Pkg = MakePackage(AssetPath, Name);
+	UGroomAsset* Existing = FindObject<UGroomAsset>(Pkg, *Name);
+	if (Existing)
+	{
+		Existing->SetNumGroup(0);
+	}
+	UGroomImportOptions* Options = NewObject<UGroomImportOptions>();
+	// no imported guides: generate them from the strands (they only drive interpolation; there is no simulation)
+	FHairGroupsInterpolation Interp;
+	Interp.InterpolationSettings.GuideType = EGroomGuideType::Generated;
+	Interp.InterpolationSettings.HairToGuideDensity = 0.02f;
+	Options->InterpolationSettings.Init(Interp, 1);
+	FHairImportContext Ctx(Options, Pkg, UGroomAsset::StaticClass(), FName(*Name), RF_Public | RF_Standalone | RF_Transactional);
+	UGroomAsset* Groom = FHairStrandsImporter::ImportHair(Ctx, Desc, Existing);
+	if (!Groom)
+	{
+		UE_LOG(LogCatEditor, Error, TEXT("ImportCatFur: the groom importer rejected %s"), *FurFile);
+		return nullptr;
+	}
+	if (!Existing)
+	{
+		FAssetRegistryModule::AssetCreated(Groom);
+	}
+	Groom->Modify();
+	const FName Slot(TEXT("Fur"));
+	TArray<FHairGroupsMaterial> Mats;
+	FHairGroupsMaterial& GM = Mats.AddDefaulted_GetRef();
+	GM.SlotName = Slot;
+	GM.Material = Material;
+	Groom->SetHairGroupsMaterials(Mats);
+	TArray<FHairGroupsRendering> Rendering = Groom->GetHairGroupsRendering();
+	for (FHairGroupsRendering& R : Rendering)
+	{
+		R.MaterialSlotName = Slot;
+		R.ShadowSettings.bUseHairRaytracingGeometry = true;
+	}
+	Groom->SetHairGroupsRendering(Rendering);
+	TArray<FHairGroupsPhysics> Physics = Groom->GetHairGroupsPhysics();
+	for (FHairGroupsPhysics& Ph : Physics)
+	{
+		Ph.SolverSettings.EnableSimulation = false;
+	}
+	Groom->SetHairGroupsPhysics(Physics);
+	Groom->PostEditChange();
+	Groom->MarkPackageDirty();
+	UE_LOG(LogCatEditor, Display, TEXT("ImportCatFur: %s -> %s (%u curves, %u points)"), *FurFile, *AssetPath, NumCurves, NumPoints);
+	return Groom;
+}
+
+UGroomBindingAsset* UCatEditorLibrary::BindCatFur(UGroomAsset* Groom, USkeletalMesh* Mesh, const FString& AssetPath)
+{
+	if (!Groom || !Mesh)
+	{
+		return nullptr;
+	}
+	UGroomBindingAsset* Binding = UGroomBlueprintLibrary::CreateNewGroomBindingAssetWithPath(AssetPath, Groom, Mesh, 100, nullptr, 0);
+	if (!Binding)
+	{
+		UE_LOG(LogCatEditor, Error, TEXT("BindCatFur: could not bind %s to %s"), *Groom->GetName(), *Mesh->GetName());
+		return nullptr;
+	}
+	Binding->MarkPackageDirty();
+	UE_LOG(LogCatEditor, Display, TEXT("BindCatFur: %s -> %s at %s"), *Groom->GetName(), *Mesh->GetName(), *AssetPath);
+	return Binding;
+}
+
 UCatProfileDataAsset* UCatEditorLibrary::BuildCatProfile(ECatId Cat, const FString& AssetPath, USkeletalMesh* Mesh, const TArray<UAnimSequence*>& Anims, const FString& AnimationFolder)
 {
 	FString Name;
@@ -1403,6 +1871,37 @@ void UCatEditorLibrary::GetSkeletalMeshBounds(USkeletalMesh* Mesh, FVector& OutM
 		OutMin = B.Min;
 		OutMax = B.Max;
 	}
+}
+
+int32 UCatEditorLibrary::SetSkeletalSlotFlags(USkeletalMesh* Mesh, int32 SlotIndex, bool bCastShadow, bool bVisibleInRayTracing)
+{
+	FSkeletalMeshModel* Model = Mesh ? Mesh->GetImportedModel() : nullptr;
+	if (!Model)
+	{
+		return 0;
+	}
+	int32 N = 0;
+	Mesh->PreEditChange(nullptr);
+	for (FSkeletalMeshLODModel& LM : Model->LODModels)
+	{
+		for (FSkelMeshSection& S : LM.Sections)
+		{
+			if (S.MaterialIndex != SlotIndex)
+			{
+				continue;
+			}
+			S.bCastShadow = bCastShadow;
+			S.bVisibleInRayTracing = bVisibleInRayTracing;
+			// the user section data is what survives the next mesh build
+			FSkelMeshSourceSectionUserData& U = LM.UserSectionsData.FindOrAdd(S.OriginalDataSectionIndex);
+			U.bCastShadow = bCastShadow;
+			U.bVisibleInRayTracing = bVisibleInRayTracing;
+			++N;
+		}
+	}
+	Mesh->PostEditChange();
+	Mesh->MarkPackageDirty();
+	return N;
 }
 
 bool UCatEditorLibrary::SaveAllDirty()

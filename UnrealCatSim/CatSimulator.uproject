@@ -26,6 +26,7 @@
 		{ "Name": "PythonScriptPlugin", "Enabled": true },
 		{ "Name": "EditorScriptingUtilities", "Enabled": true },
 		{ "Name": "Niagara", "Enabled": true },
+		{ "Name": "HairStrands", "Enabled": true },
 		{ "Name": "Synthesis", "Enabled": true },
 		{ "Name": "Fab", "Enabled": false },
 		{ "Name": "ModelingToolsEditorMode", "Enabled": false, "TargetAllowList": [ "Editor" ] }

@@ -16,6 +16,7 @@ class UCatCombatComponent;
 class UCatSocialComponent;
 class UCatSynthComponent;
 class UCatBodyClearanceComponent;
+class UGroomComponent;
 class USphereComponent;
 
 UCLASS()
@@ -62,6 +63,10 @@ public:
 	/** Keeps head, rump and ears out of walls, glass, ceilings and other cats (the capsule only covers the middle). */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Cat")
 	TObjectPtr<UCatBodyClearanceComponent> BodyClearance;
+
+	/** Strand fur bound to the mesh (the profile's Fur / FurBinding); empty when the profile has none. */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Cat")
+	TObjectPtr<UGroomComponent> FurComp;
 
 	/** Query-only CatBody spheres over the head and the haunches, placed by BodyClearance, for other cats to bump. */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Cat")
@@ -171,6 +176,12 @@ public:
 	/** Verification: (Head - Pelvis) . ActorForward after orientation fix. */
 	UFUNCTION(BlueprintCallable, Category = "Cat")
 	float MeasureForwardAlignment() const;
+
+	/** Wears the profile's strand fur in the path tracer only, and keeps the mesh in Lumen's GI scene unless cat.gfx.CatsInLumenGI is 0; the graphics subsystem calls this on every mode switch. */
+	void RefreshFur();
+
+	/** Shell fur on screen (the profile's mesh has shell layers) that the subsystem's Lumen fur filter should soften. */
+	bool WantsFurFilter() const;
 
 protected:
 	virtual void BeginPlay() override;

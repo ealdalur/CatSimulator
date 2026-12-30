@@ -40,6 +40,7 @@ run_game.bat                 :: /Game/Maps/MainHouse7931 -game -dx12
 | `/reexport` | Rerun the Blender export even if `RawImports` already exists. Implies `/reimport`, so the new export replaces the previously imported content. |
 | `/noexport` | Never run Blender. |
 | `/reimport` | Re-import every asset through Interchange (`CATSIM_REIMPORT=1`). |
+| `/reimportcats` | Re-import only the three cat GLBs from `Models/Cats` (`CATSIM_REIMPORT_CATS=1`), so a cat model or animation change reaches the game without a full reimport. |
 | `/noworld` | Compile only. |
 | `/nogame` | Skip the standalone `CatSimulator` game target. |
 | `/test` | Run the `CatSim.*` automation tests. |
@@ -106,7 +107,7 @@ Set `CATSIM_STEPS` to run a subset; the default runs all five.
 
 | Step | What it does |
 |---|---|
-| `materials` | Master materials, built in C++ by `UCatEditorLibrary::BuildMasterMaterial`: <ul><li>window glass (ThinTranslucent)</li><li>frosted glass</li><li>pool (SingleLayerWater)</li><li>shower curtain (TwoSidedFoliage)</li><li>cat coat (Cloth / Specular 0.12)</li><li>eyes (ClearCoat)</li><li>vehicle paint</li><li>grass</li><li>sky dome</li></ul> Also creates `MPC_CatWorld` and the physical materials. |
+| `materials` | Master materials, built in C++ by `UCatEditorLibrary::BuildMasterMaterial`: <ul><li>window glass (ThinTranslucent)</li><li>frosted glass</li><li>pool (SingleLayerWater)</li><li>shower curtain (TwoSidedFoliage)</li><li>cat coat (Cloth / Specular 0.12)</li><li>cat shell fur and its post-process filter</li><li>cat strand fur (path tracer)</li><li>eyes (ClearCoat)</li><li>vehicle paint</li><li>grass</li><li>sky dome</li></ul> Also creates `MPC_CatWorld` and the physical materials. |
 | `cats` | Interchange import into `/Game/Characters/Cats/<Name>/`. All three cats share Cheezit's 31-bone skeleton and get 27 clips each. Also builds `DA_<Name>` profiles and the coat/eye material instances. |
 | `world` | <ul><li>hero zones, doors, props, neighbourhood chunks, ISM sources, vehicles, grass tuft</li><li>the sky EXRs, imported as long-lat TextureCubes</li><li>material remapping</li></ul> |
 | `collision` | Complex-as-simple on architecture; convex or box shapes on props. |
@@ -366,7 +367,7 @@ Game-side audit options:
 | `-CatGfxModes=1`, `2` or `12` | Path tracer, Lumen, or both. |
 | `-CatCaptureSPP=<n>` | Path-tracer samples per capture. The default is 128. |
 | `-CatGfxLumenViz=3,5,8,13` | After each Lumen shot, also capture these `r.Lumen.Visualize` modes. |
-| `-CatGfxVariants="base=\|a=cmd1;cmd2"` | A/B test in one launch: one Lumen pass per variant (a `pt_` name uses the path tracer), its console commands run first (cumulative). Extra commands: `cat.pp.LumenDiffuseColorBoost <v>` (post-process value), `cat.light.sun <scale>` / `cat.light.sky <scale>` (relative to the authored intensity; exposure stays on the authored sun), `cat.gfx.settle <s>` (Lumen convergence time per shot, default 24 s), `cat.gfx.hide <a,b>` (hide static meshes whose name contains a token; `cat.gfx.hide` alone restores), `cat.mat.scalar <token> <param> <value>` (dynamic-instance override of a scalar parameter on every slot whose material name contains the token). |
+| `-CatGfxVariants="base=\|a=cmd1;cmd2"` | A/B test in one launch: one Lumen pass per variant (a `pt_` name uses the path tracer), its console commands run first (cumulative). Extra commands: `cat.pp.LumenDiffuseColorBoost <v>` (post-process value), `cat.light.sun <scale>` / `cat.light.sky <scale>` (relative to the authored intensity; exposure stays on the authored sun), `cat.gfx.settle <s>` (Lumen convergence time per shot, default 24 s), `cat.gfx.hide <a,b>` (hide static meshes whose name contains a token; `cat.gfx.hide` alone restores), `cat.mat.scalar <token> <param> <value>` (dynamic-instance override of a scalar parameter on every slot whose material name contains the token), `cat.gfx.orbit <deg/s> [s] [cat]` (after the settle the camera turns in place, or with `cat` circles the cat nearest its view axis from the game camera's 145 cm chase position, for [s] seconds (default 0.4), and the frame is captured mid-motion, unpaused: temporal ghosting in a fast pan). |
 
 Per-object diagnostics (run with Blender's Python, `python.exe -I`):
 
@@ -441,6 +442,35 @@ The gameplay verification (`/verify`) is separate and does not run during the au
     put a cyan halo next to the robot (hiding that mesh took the halo from +1.61 to +0.01 EV against Cycles
     sky-only). Each cell is now split into groups of objects whose bounding boxes touch within 2 cm
     (`touch_groups`): an asset's parts touch, rooms are separated by wall thickness. About 810 hero meshes.
+  - **The cats keep their cards.** A moving cat's surface-cache lighting lags: after a walk through the sunshine
+    Cheezit can light the floor and walls indoors with an orange glow for a while. The obvious fixes cost her
+    reflections. `r.MeshCardRepresentation.SkeletalMesh=0` (no cards) leaves hit-lit reflections only the direct
+    light, so in a mirror she is black. Taking the cats out of Lumen's GI (`bAffectDynamicIndirectLighting`, the
+    diagnostic `cat.gfx.CatsInLumenGI 0`) also drops them from ray-traced reflections, and this project has
+    reflection screen traces off. `cat.gfx.RecaptureCats` rebuilds only the cats' cards.
+- **Coplanar faces (z-fighting).** The scene has about 120 m² where faces of two objects lie in one plane, face the
+  same way and overlap. Examples are walls meeting at corners, door jambs in their wall openings, trim on walls,
+  toe-kicks and slabs. The depth test then picks the winner pixel by pixel, so in motion the front surface blinks.
+  No depth tolerance helps, because the depths are equal. The scene's near-coplanar pairs are either exactly
+  coplanar or at least 0.5 mm apart, and the reversed float depth buffer separates about 1 µm at 20 m.
+  The exporter's `coplanar_pushes` runs over the house and yard before any mesh is built:
+  - the faces of each overlapping pair are rasterised on a 5 mm grid in their shared plane. Only faces whose
+    normals agree within about 0.01° count; a sculpted, slightly wavy mesh crossing a plane (the family-room rug
+    through the floor) is not coplanar, and pushing it would only meet its next triangle;
+  - one face of each pair is moved 0.3 mm out along its normal, so it is in front everywhere. Not 0.5 mm: the
+    model offsets some details by 0.5 or 1 mm, and a push onto one would make a new overlap;
+  - which face goes in front follows one fixed order. A main face of its object comes first: one whose
+    direction holds at least half of the object's surface (a wall's front, a floor's top, a trim board's face).
+    Then the smaller object (bounding-box diagonal): the trim, the jamb, the detail on its base surface;
+  - the main-face rule is for wall corners. A wall's end cap or a corner post's side often lies in the next
+    wall's outside face, painted with the room colour or trim white. Smaller-first put those in front: a blue
+    strip on the front corner by the office, greige and white strips on the back corners, a dark beam top in
+    the upstairs bridge floor;
+  - the scan repeats on the moved geometry, up to 10 rounds, until no overlap is left. A face that is in front
+    against two objects can meet a partner that was moved for another pair.
+  `Manifests/_coplanar.json` lists every pair with its area, the pairs of different materials with the face put in
+  front (`mixed_materials`), and the pairs where the larger object's main face went in front (`facing_flips`).
+  `--steps coplanar` runs only the scan (about 15 min). The neighbourhood's instanced meshes are not covered.
 - **Vehicles.** Each vehicle class is decimated to at most 200k triangles. The sources have 0.5–2.1 M. The
   old 25k budget crumpled the body panels, and their normals then mirrored the ground. Smooth normals are
   rebuilt with sharp edges above 35°.
@@ -607,6 +637,31 @@ The gameplay verification (`/verify`) is separate and does not run during the au
   auto-exposure from EV100 3.4 to 11.8: the darkest Blender camera's exposure − (0.5 + `AE_HEADROOM_EV` = 2) EV, so
   dark rooms can brighten beyond the authored exposures, up to the brightest camera's + 0.5 EV, so outdoor views and
   the sky stay as authored. It adapts at 5.6 EV/s up and 4.4 EV/s down (`AE_SPEED_SCALE` = 2).
+- **Cat models and fur.** The cats are the GLBs in `Models/Cats`. The scripts in `tools/cats` edit them; they don't
+  build cats from nothing. Each one reads a cat GLB and writes an edited one, in headless Blender 5.1 with its
+  bundled Python and numpy, and needs nothing else. The house stays read-only.
+  - `Models/` is not versioned, so a fresh clone needs the edited `Models/Cats` folder copied over: `cheezit.glb`,
+    `cheezit.fur`, `oreo.glb`, `tokoyami.glb`. The scripts can't recreate the cats' meshes, textures or animations.
+  - `aim_eyes.py <in.glb> <out.glb>` turns each eyeball so its painted pupil faces out of the lid opening. The
+    pupils were 12–17° off, which gave the cats a "dead" look. Run on all three cats.
+  - `ears.py <in.glb> <out.glb> --length 1.3` sets the ear length, in eye-to-eye distances, measured from the base
+    to the tip. It shortens or lengthens the ears along their own axis and leaves the base in place. Oreo's ears are
+    set to 1.3, as measured on `Models/Cats/cat_references/oreo2.jpg` (they were 1.5). It takes a target, so
+    re-running it doesn't shrink the ears again.
+  - `groom.py <glb> <out.fur>` grows Cheezit's strand fur, about 200k hairs. `ImportCatFur` imports it as a UE
+    Groom. Only the path tracer wears it: in Lumen it cost about 33 ms a frame on a close-up and its sampled lighting
+    was grainy in motion.
+  - `shells.py <glb> <out.glb>` adds shell fur, the real-time fur of open-world games: 24 skinned copies of the
+    coat, stepped out along the strand paths, with short fur on the muzzle and none on the nose leather.
+  - `shells.py` and `groom.py` both take existing shells off their input first, so they run on
+    `Models/Cats/cheezit.glb` as it is, and `in = out` is fine.
+  - The shells use the `CatFurShell` master. It draws soft fur clumps at two scales on each layer, from a 3D grid
+    over the hair's root position, so nothing changes from frame to frame. Its layer 0 is the coat itself.
+  - The shells cast no shadow and stay out of the ray-tracing scene (`SetSkeletalSlotFlags`).
+  - In Lumen, `M_CatFurDenoise` softens the clump edges before TSR. It finds the shells by a GBuffer tag (Cloth,
+    cloth amount 153/255), so no custom-depth pass is needed.
+  - Cost on the RTX PRO 2000 laptop at 1600×1200: about 2–2.5 ms a frame with Cheezit on screen, against 15–35 ms
+    for the strands.
 - **Fur-tuft FX.** `AFurTuftBurst` uses `/Game/FX/NS_FurTufts` (Niagara) when that asset exists. Otherwise it
   falls back to a self-simulated instanced-mesh burst that behaves the same, so fights always show fur
   without a hand-authored Niagara asset.

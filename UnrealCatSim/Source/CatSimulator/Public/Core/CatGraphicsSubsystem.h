@@ -119,6 +119,13 @@ private:
 	TArray<FCatTwinSlot> TwinSlots;
 	UPROPERTY() TMap<TObjectPtr<UMaterialInterface>, TObjectPtr<UMaterialInterface>> TwinCache;
 	TWeakObjectPtr<UWorld> TwinWorld;
+	/** Strand-fur denoise post-process: on in the Lumen mode (re-applied when the level changes). */
+	void UpdateFurDenoise();
+	UPROPERTY() TObjectPtr<UMaterialInterface> FurDenoiseMat;
+	TWeakObjectPtr<UWorld> FurDenoiseWorld;
+	bool bFurDenoiseOn = false;
+	bool bShellFurInWorld = false;
+	double FurDenoiseNextCheck = 0.0;
 
 	ECatRenderMode Mode = ECatRenderMode::LumenHWRT;
 	bool bPhotoMode = false;

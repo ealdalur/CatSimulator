@@ -2,7 +2,7 @@
 rem ==========================================================================================
 rem  Cat Simulator - one-shot build driver (all paths relative to this file).
 rem
-rem    build_project.bat [/reexport] [/noexport] [/noworld] [/reimport] [/nogame] [/test] [/verify]
+rem    build_project.bat [/reexport] [/noexport] [/noworld] [/reimport] [/reimportcats] [/nogame] [/test] [/verify]
 rem                      [/gfxaudit] [/rerender] [/lowmem] [/nolowmem]
 rem
 rem    Low-memory mode (automatic with 16 GB of RAM or less; force with /lowmem, turn off with /nolowmem): the world
@@ -16,7 +16,8 @@ rem                        A fresh export always implies /reimport: the world bu
 rem                        content imported from the previous export and mixes it with the new manifests.
 rem    2. UBT            CatSimulatorEditor (+ CatSimulator game target unless /nogame), Win64 Development.
 rem    3. World builder    tools\ue_build_world.py in UnrealEditor-Cmd (skip with /noworld,
-rem                        force a fresh Interchange import with /reimport). Built in passes: building meshes leaves
+rem                        force a fresh Interchange import with /reimport, or of only the three cats from
+rem                        Models\Cats with /reimportcats). Built in passes: building meshes leaves
 rem                        memory behind that only the end of the editor process frees, so once a pass holds half
 rem                        the RAM it saves its work and exits, and the next pass carries on in a fresh process.
 rem    4. /test            runs the CatSim.* automation tests.
@@ -46,6 +47,7 @@ set "DO_VERIFY=0"
 set "DO_GFX=0"
 set "DO_RERENDER=0"
 set "CATSIM_REIMPORT="
+set "CATSIM_REIMPORT_CATS="
 set "LOWMEM=auto"
 :parse
 if "%~1"=="" goto parsed
@@ -53,6 +55,7 @@ if /i "%~1"=="/reexport" set "DO_EXPORT=1"
 if /i "%~1"=="/noexport" set "DO_EXPORT=0"
 if /i "%~1"=="/noworld"  set "DO_WORLD=0"
 if /i "%~1"=="/reimport" set "CATSIM_REIMPORT=1"
+if /i "%~1"=="/reimportcats" set "CATSIM_REIMPORT_CATS=1"
 if /i "%~1"=="/nogame"   set "DO_GAME=0"
 if /i "%~1"=="/test"     set "DO_TEST=1"
 if /i "%~1"=="/verify"   set "DO_VERIFY=1"

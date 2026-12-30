@@ -4,7 +4,7 @@ Cat Simulator - headless Blender -> Unreal Engine 5.9 asset pipeline.
 Usage (from the repository root, never modifies the source .blend):
 
     blender.exe -b Models/House/house_replica.blend --python tools/export_to_unreal.py -- \
-        [--out UnrealCatSim/RawImports] [--steps all|sky,hero,doors,props,instances,lawns,meta,matfix]
+        [--out UnrealCatSim/RawImports] [--steps all|sky,hero,doors,props,instances,lawns,meta,matfix,coplanar]
         [--veh-tris 200000]
 
 Outputs (all relative to --out):
@@ -21,7 +21,8 @@ Outputs (all relative to --out):
     Instances/vehicles.glb             one decimated mesh per vehicle / template class (local space) -> ISM
     Instances/grass_tuft.glb           procedural 3-segment curved grass tuft for HISM scattering
     ViewTransform/view_lut.png/.json   the scene's view transform + look baked to a 64^3 LUT (game tonemapper)
-    Manifests/*.json                   world_layout, doors, props, cameras, lawns, perches, easter_eggs, lighting
+    Manifests/*.json                   world_layout, doors, props, cameras, lawns, perches, easter_eggs, lighting,
+                                       _coplanar (z-fighting faces pushed apart, see coplanar_pushes)
     (Cycles ground truth: tools/graphics_audit/render_cycles_reference.py -> UnrealCatSim/GraphicsAudit/Reference)
 
 Coordinate contract: Blender (m, RH, Z-up)  ->  UE (cm, LH, Z-up):  P_ue = (100x, -100y, 100z)
@@ -1497,9 +1498,19 @@ def write_materials_manifest():
         # the coordinates baked into the meshes' UVMap for this material (bake_texture_coords); None = render UVs
         spec = UV_SPECS.get(name)
         d["uv_coords"] = spec.get("coords") if spec else None
-    data = dict(schema=MAT_SCHEMA, materials=dict(sorted(MATERIALS.items())),
-                textures=dict(sorted((k, v) for k, v in TEXTURES.items() if v is not None)))
+    mats = dict(MATERIALS)
+    texs = {k: v for k, v in TEXTURES.items() if v is not None}
     p = os.path.join(OUT, "Manifests", "_materials.json")
+    full = {"hero", "doors", "props", "instances", "lawns"} <= OPT["steps"]
+    if not full and os.path.exists(p):
+        # a partial --steps run sees only its own assets' materials: keep the other assets' entries (the world
+        # builder reads every slot from here; a hero-only export once dropped every vehicle material)
+        with open(p, encoding="utf-8") as f:
+            old = json.load(f)
+        if old.get("schema") == MAT_SCHEMA:
+            mats = {**old.get("materials", {}), **mats}
+            texs = {**old.get("textures", {}), **texs}
+    data = dict(schema=MAT_SCHEMA, materials=dict(sorted(mats.items())), textures=dict(sorted(texs.items())))
     os.makedirs(os.path.dirname(p), exist_ok=True)
     with open(p, "w", encoding="utf-8", newline="\n") as f:
         json.dump(data, f, indent=1, sort_keys=True)
@@ -1850,6 +1861,201 @@ def obj_translucency(o):
     return "M" if len(kinds) > 1 else ("T" if True in kinds else "O")
 
 
+# ----------------------------------------------------------------------------------------------
+# Coplanar overlaps (z-fighting): faces of two objects in one plane, facing the same way
+# ----------------------------------------------------------------------------------------------
+COPLANAR_PUSH = {}     # object name -> (vertex count, {vertex index: world-space displacement})
+COPLANAR_GAP = 5e-5    # m: planes this close count as one (the scene's near-coplanar pairs are 0 or >= 0.5 mm apart)
+COPLANAR_CELL = 0.005  # m: overlap raster in the plane
+COPLANAR_STEP = 3e-4   # m: the push; the depth buffer separates far less (reversed float Z: ~1 um at 20 m). Not
+                       # 0.5 mm: the model offsets details by 0.5 / 1 mm, and a push onto one would make a new overlap
+COPLANAR_PARALLEL = 1 - 2e-8  # normals' dot: within ~0.01 deg. A sculpted, slightly wavy mesh crossing a plane (a
+                       # rug through the floor) is not coplanar; pushing it only meets its next triangle
+COPLANAR_MAIN = 0.5    # facing share from which a face is a main face of its object (in front of ends and sides)
+
+
+def coplanar_pushes(objs, rounds=10):
+    """Where faces of two objects lie in one plane, face the same way and overlap, the rasteriser's winner changes
+    pixel by pixel as the camera moves (the trim / wall blinking at wall joins and mouldings). From the geometry
+    alone: of each overlapping pair the smaller object (world bounding-box diagonal) - the detail placed on a base
+    surface (trim on a wall, a jamb in its opening, a joint strip on a slab) - has its overlapping faces moved
+    COPLANAR_STEP out along their normal, so it is in front everywhere. Unless its face is only an end or side of
+    it and the larger object's a main face (facing share, COPLANAR_MAIN): a wall's end cap or a corner post's
+    side lying in another wall's outside face keeps whatever paint the room side got and stays behind. Repeated on the moved geometry until no
+    overlap is left: a face that loses against two objects can meet a partner that was pushed for another pair.
+    Fills COPLANAR_PUSH (applied by eval_mesh) and returns a report."""
+    import numpy as np
+    t0 = time.time()
+    dg = depsgraph()
+    VP, TV, OBJ, MAT = [], [], [], []
+    names, size, nverts, base = [], [], [], []
+    nv = 0
+    for o in objs:
+        try:
+            me = bpy.data.meshes.new_from_object(o.evaluated_get(dg), preserve_all_data_layers=False, depsgraph=dg)
+        except RuntimeError:
+            continue
+        if me is None:
+            continue
+        me.calc_loop_triangles()
+        n = len(me.loop_triangles)
+        if n:
+            co = np.empty(len(me.vertices) * 3)
+            me.vertices.foreach_get("co", co)
+            M = np.array(o.matrix_world)
+            co = co.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3]
+            tv = np.empty(n * 3, np.int64)
+            me.loop_triangles.foreach_get("vertices", tv)
+            mi = np.empty(n, np.int64)
+            me.loop_triangles.foreach_get("material_index", mi)
+            slots = [s.material.name if s.material else "" for s in o.material_slots] or [""]
+            MAT.append(np.array(slots, object)[np.clip(mi, 0, len(slots) - 1)])
+            VP.append(co)
+            TV.append(tv.reshape(-1, 3) + nv)
+            OBJ.append(np.full(n, len(names)))
+            names.append(o.name)
+            nverts.append(len(me.vertices))
+            base.append(nv)
+            nv += len(me.vertices)
+            size.append(float(np.linalg.norm(co.max(0) - co.min(0))))
+        bpy.data.meshes.remove(me)
+    COPLANAR_PUSH.clear()
+    if not VP:
+        return {}
+    VP0 = np.concatenate(VP)
+    VP = VP0.copy()
+    TV, OBJ, MAT = np.concatenate(TV), np.concatenate(OBJ), np.concatenate(MAT)
+    cell = COPLANAR_CELL
+    # facing share of each triangle: the part of its object's surface parallel to it (either side). A wall's front
+    # or a trim board's face is most of its object; the end or side of a wall or post is a small part.
+    P0 = VP0[TV]
+    cr0 = np.cross(P0[:, 1] - P0[:, 0], P0[:, 2] - P0[:, 0])
+    ar0 = np.linalg.norm(cr0, axis=1)
+    n0c = cr0 / np.maximum(ar0, 1e-30)[:, None]
+    flip = np.take_along_axis(n0c, np.argmax(np.abs(n0c) > 1e-3, 1)[:, None], 1) < 0
+    nk = np.round(np.where(flip, -n0c, n0c) * 50).astype(np.int64)
+    _, kinv = np.unique(np.column_stack([OBJ, nk]), axis=0, return_inverse=True)
+    kinv = kinv.ravel()
+    FACING = (np.bincount(kinv, ar0)[kinv] / np.maximum(np.bincount(OBJ, ar0)[OBJ], 1e-30))
+    MAIN = FACING >= COPLANAR_MAIN
+    pairs = defaultdict(float)
+    flips = defaultdict(float)  # first round, the larger object in front (its face a main face, the other's not)
+    mixed = defaultdict(float)  # first round, different materials: (front obj, front mat, back obj, back mat) -> m2
+    pushed = set()
+    per_round = []
+    last = []
+    for rnd in range(rounds):
+        P = VP[TV]
+        cr = np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0])
+        a2 = np.linalg.norm(cr, axis=1)
+        tri = np.flatnonzero(a2 > cell * cell * 0.5)
+        N = cr[tri] / a2[tri, None]
+        D = np.einsum("ij,ij->i", N, P[tri, 0])
+        # plane buckets: quantised normal and offset; each triangle also joins the next offset bucket
+        nq = np.round(N * 200).astype(np.int64)
+        dq = np.floor(D / (2 * COPLANAR_GAP)).astype(np.int64)
+        m = len(tri)
+        key = np.stack([np.tile(nq[:, 0], 2), np.tile(nq[:, 1], 2), np.tile(nq[:, 2], 2),
+                        np.concatenate([dq, dq + 1])], 1)
+        _, inv = np.unique(key, axis=0, return_inverse=True)
+        inv = inv.ravel()
+        srt = np.argsort(inv, kind="stable")
+        loser = set()
+        for g in np.split(srt, np.flatnonzero(np.diff(inv[srt])) + 1):
+            g = np.unique(g % m)
+            if len(g) < 2 or len(np.unique(OBJ[tri[g]])) < 2:
+                continue
+            n0 = N[g[0]]
+            ax = np.array([1.0, 0, 0]) if abs(n0[0]) < 0.9 else np.array([0, 1.0, 0])
+            u = np.cross(n0, ax)
+            u /= np.linalg.norm(u)
+            v = np.cross(n0, u)
+            T = P[tri[g]]
+            U, V = T @ u, T @ v
+            lu, lv, hu, hv = U.min(1), V.min(1), U.max(1), V.max(1)
+            gu, gv = lu.min(), lv.min()
+            W = int((hu.max() - gu) / cell) + 2
+            H = int((hv.max() - gv) / cell) + 2
+            if W * H > 3e7:
+                log(f"  coplanar: plane group of {len(g)} triangles too large to raster ({W}x{H}), skipped")
+                continue
+            first = np.full((H, W), -1, np.int64)
+            for j in range(len(g)):
+                i0, i1 = int((lu[j] - gu) / cell), int((hu[j] - gu) / cell) + 1
+                j0, j1 = int((lv[j] - gv) / cell), int((hv[j] - gv) / cell) + 1
+                X, Y = np.meshgrid(gu + (np.arange(i0, i1) + 0.5) * cell, gv + (np.arange(j0, j1) + 0.5) * cell)
+                (x0, x1, x2), (y0, y1, y2) = U[j], V[j]
+                den = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+                if abs(den) < 1e-14:
+                    continue
+                l0 = ((y1 - y2) * (X - x2) + (x2 - x1) * (Y - y2)) / den
+                l1 = ((y2 - y0) * (X - x2) + (x0 - x2) * (Y - y2)) / den
+                ins = (l0 > 1e-6) & (l1 > 1e-6) & (1 - l0 - l1 > 1e-6)  # strictly inside: tiles sharing an edge never overlap
+                if not ins.any():
+                    continue
+                sub = first[j0:j1, i0:i1]
+                prev = sub[ins]
+                hit = prev >= 0
+                if hit.any():
+                    a_t = g[prev[hit]]
+                    b_t = g[j]
+                    for a in np.unique(a_t):
+                        oa, ob = OBJ[tri[a]], OBJ[tri[b_t]]
+                        if oa == ob or abs(D[a] - D[b_t]) > COPLANAR_GAP or N[a] @ N[b_t] < COPLANAR_PARALLEL:
+                            continue
+                        # one fixed order (so the rounds converge): a main face before an end or side (a wall's end
+                        # cap or a post's side lying in another wall's outside face), then the smaller object
+                        ta, tb = tri[a], tri[b_t]
+                        lt, wt = (ta, tb) if (not MAIN[ta], size[oa], names[oa]) < (not MAIN[tb], size[ob], names[ob]) \
+                            else (tb, ta)
+                        if rnd == 0 and (size[OBJ[lt]], names[OBJ[lt]]) > (size[OBJ[wt]], names[OBJ[wt]]):
+                            flips[(names[OBJ[lt]], MAT[lt], round(float(FACING[lt]), 2), names[OBJ[wt]], MAT[wt],
+                                   round(float(FACING[wt]), 2))] += float((a_t == a).sum()) * cell * cell
+                        loser.add(int(lt))
+                        ar = float((a_t == a).sum()) * cell * cell
+                        pairs[tuple(sorted((names[oa], names[ob])))] += ar
+                        if rnd == 0 and MAT[lt] != MAT[wt]:
+                            mixed[(names[OBJ[lt]], MAT[lt], names[OBJ[wt]], MAT[wt])] += ar
+                sub[ins & (sub < 0)] = j
+        per_round.append(len(loser))
+        if not loser:
+            break
+        last = sorted({(names[OBJ[t]], MAT[t]) for t in loser})
+        # move the losing faces' vertices along the face normal; a vertex of faces with different normals moves
+        # along each once
+        moved = {}
+        for t in loser:
+            nrm = cr[t] / a2[t]
+            for gvi in TV[t]:
+                d = moved.get(int(gvi))
+                moved[int(gvi)] = nrm * COPLANAR_STEP if d is None else (
+                    d if np.dot(d, nrm) > COPLANAR_STEP * COPLANAR_STEP * 0.99 else d + nrm * COPLANAR_STEP)
+        for gvi, d in moved.items():
+            VP[gvi] += d
+        pushed |= loser
+    disp = VP - VP0
+    for oi, nm in enumerate(names):
+        dv = disp[base[oi]:base[oi] + nverts[oi]]
+        nz = np.flatnonzero(np.abs(dv).max(1) > 0)
+        if len(nz):
+            COPLANAR_PUSH[nm] = (nverts[oi], {int(i): tuple(dv[i]) for i in nz})
+    report = dict(gap_m=COPLANAR_GAP, step_m=COPLANAR_STEP, cell_m=cell, objects_scanned=len(names),
+                  objects_pushed=len(COPLANAR_PUSH), faces_pushed=len(pushed), faces_per_round=per_round,
+                  overlap_m2=round(sum(pairs.values()), 3),
+                  pairs=[dict(a=a, b=b, overlap_cm2=round(s * 1e4, 1)) for (a, b), s in
+                         sorted(pairs.items(), key=lambda kv: -kv[1])],
+                  unresolved=[] if per_round[-1] == 0 else [dict(obj=o, mat=m) for o, m in last],
+                  facing_flips=[dict(front=f, front_mat=fm, front_share=fs, back=b, back_mat=bm, back_share=bs,
+                                     overlap_cm2=round(v * 1e4, 1))
+                                for (f, fm, fs, b, bm, bs), v in sorted(flips.items(), key=lambda kv: -kv[1])],
+                  mixed_materials=[dict(front=f, front_mat=fm, back=b, back_mat=bm, overlap_cm2=round(s * 1e4, 1))
+                                   for (f, fm, b, bm), s in sorted(mixed.items(), key=lambda kv: -kv[1])])
+    log(f"coplanar overlaps: {report['overlap_m2']} m2 in {len(pairs)} object pairs; {len(pushed)} faces of "
+        f"{len(COPLANAR_PUSH)} objects pushed {COPLANAR_STEP * 1000:g} mm, per round {per_round} "
+        f"({time.time() - t0:.0f} s)")
+    return report
+
+
 def eval_mesh(obj, matrix, keep=None):
     """Evaluated mesh copy of obj with `matrix` baked into vertices (None if no faces). keep = 'T' / 'O' keeps only
     the faces whose material is translucent / opaque in UE (ue_translucent)."""
@@ -1863,6 +2069,12 @@ def eval_mesh(obj, matrix, keep=None):
         if me:
             bpy.data.meshes.remove(me)
         return None
+    push = COPLANAR_PUSH.get(obj.name)
+    if push and push[0] == len(me.vertices):
+        # coplanar_pushes: world-space displacements, in object space here (before any face is dropped)
+        inv3 = obj.matrix_world.to_3x3().inverted_safe()
+        for vi, d in push[1].items():
+            me.vertices[vi].co += inv3 @ Vector(d)
     # object-linked material slots
     for i, slot in enumerate(obj.material_slots):
         if i < len(me.materials):
@@ -3197,12 +3409,19 @@ def main():
         import view_lut
         path, meta = view_lut.bake(SCENE, os.path.join(OUT, "ViewTransform"))
         log("  view transform LUT:", meta["view_transform"], "/", meta["look"], "->", os.path.relpath(path, OUT))
-    need_geo = OPT["steps"] & {"hero", "doors", "props", "instances", "lawns", "meta"}
+    need_geo = OPT["steps"] & {"hero", "doors", "props", "instances", "lawns", "meta", "coplanar"}
     if not need_geo:
         return
     geo, veh, tpl = all_scene_geometry()
     invalidate_depsgraph()
     log(f"geometry objects: {len(geo)}  vehicle instances: {len(veh)}  template instances: {len(tpl)}")
+    if OPT["steps"] & {"hero", "doors", "props", "coplanar"}:
+        # house and yard (hero zones): every exported hero / door / prop mesh is evaluated through eval_mesh
+        rep = coplanar_pushes([o for o in geo if obj_zone(o) in HERO_ZONES])
+        with open(os.path.join(OUT, "Manifests", "_coplanar.json"), "w", encoding="utf-8") as f:
+            json.dump(rep, f, indent=1)
+        if OPT["steps"] == {"coplanar"}:
+            return
     excluded = set()
     excluded |= export_doors(geo)
     excluded |= export_props(geo, excluded) if OPT["steps"] & {"props", "hero"} else set()

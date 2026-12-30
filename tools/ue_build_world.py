@@ -11,6 +11,7 @@ Run from the repository root (paths are resolved relative to this file, never ha
 Optional environment variables:
     CATSIM_STEPS     comma list of: materials,cats,world,collision,level   (default: all)
     CATSIM_REIMPORT  1 = re-import GLBs even if the assets already exist   (default: 0)
+    CATSIM_REIMPORT_CATS  1 = re-import only the three cat GLBs from ./Models/Cats (default: 0)
     CATSIM_PASS      build_project.bat runs the builder as passes 1, 2, ... (separate editor processes) while a pass
                      ends with "[CatBuild] CONTINUE": each pass works until it holds half the machine's RAM, and
                      the next one carries on from tools/logs/ue_build_state.json (see "passes" below). Unset = one
@@ -58,6 +59,8 @@ MAP = "/Game/Maps/MainHouse7931"
 
 STEPS = set(s.strip() for s in os.environ.get("CATSIM_STEPS", "materials,cats,world,collision,level").split(",") if s.strip())
 REIMPORT = os.environ.get("CATSIM_REIMPORT", "0") == "1"
+# import kinds that are re-imported although their assets exist (CATSIM_REIMPORT covers every kind)
+REIMPORT_KINDS = {"cat"} if os.environ.get("CATSIM_REIMPORT_CATS", "0") == "1" else set()
 LOWMEM = os.environ.get("CATSIM_LOWMEM", "0") == "1"
 
 SUN_LUX = 80000.0
@@ -370,6 +373,8 @@ def make_pipeline(kind, skeleton=None):
         setp(mesh, "import_static_meshes", False)
         setp(mesh, "import_morph_targets", True)
         setp(mesh, "create_physics_asset", False)
+        # glTF COLOR_0 (the fur cards' coat colour, CatFurCards multiplies it in): keep it, never ignore it
+        set_enum(common, "vertex_color_import_option", "REPLACE")
         setp(anim, "import_animations", True)
         setp(skc, "use_t0_as_ref_pose", False)
         if skeleton is not None:
@@ -472,10 +477,11 @@ def ensure_import(src, dest, kind, skeleton=None):
     IMPORT_SOURCES[dest] = src
     if dest in STATE["imported"]:
         return  # an earlier pass of this build
-    if REIMPORT or not EAL.does_directory_exist(dest) or not EAL.list_assets(dest, recursive=True, include_folder=False):
+    reimport = REIMPORT or kind in REIMPORT_KINDS
+    if reimport or not EAL.does_directory_exist(dest) or not EAL.list_assets(dest, recursive=True, include_folder=False):
         if os.path.isfile(src):
             checkpoint(os.path.getsize(src) / 1048576.0 * IMPORT_NEED_PER_MB)
-        if REIMPORT:
+        if reimport:
             # Interchange's replace_existing refreshes meshes and textures but keeps an existing UMaterial, so a
             # reimport silently kept materials from older exports (stale KHR_texture_transform scales on top of
             # the baked UVs, pre-fix sheen/clearcoat). Drop the generated materials so they are rebuilt.
@@ -511,6 +517,9 @@ MASTERS = {
     "foliage": ("/Game/Materials/M_TwoSidedFoliage", MK.FOLIAGE_CURTAIN),
     "cloth": ("/Game/Materials/M_CatCoat_Cloth", MK.CAT_COAT_CLOTH),
     "coatspec": ("/Game/Materials/M_CatCoat_Specular", MK.CAT_COAT_SPECULAR),
+    "furcards": ("/Game/Materials/M_CatFurCards", MK.CAT_FUR_CARDS),
+    "furstrands": ("/Game/Materials/M_CatFurStrands", MK.CAT_FUR_STRANDS),
+    "furshell": ("/Game/Materials/M_CatFurShell", MK.CAT_FUR_SHELL),
     "eye": ("/Game/Materials/M_CatEye", MK.CAT_EYE),
     "paint": ("/Game/Materials/M_VehiclePaint", MK.VEHICLE_PAINT),
     "grass": ("/Game/Materials/M_GrassTuft_Master", MK.GRASS_TUFT),
@@ -521,6 +530,7 @@ MASTERS = {
     "principled": ("/Game/Materials/M_BlenderPrincipled", MK.PRINCIPLED),
     "sky": ("/Game/Materials/M_SkyDome", MK.SKY_DOME),
     "viewxf": ("/Game/PostProcess/M_CatViewTransform", MK.VIEW_TRANSFORM),
+    "furdenoise": ("/Game/PostProcess/M_CatFurDenoise", MK.CAT_FUR_DENOISE),
 }
 PHYS = MM.PHYS
 
@@ -661,6 +671,8 @@ def read_glb_materials(path):
             "clearcoat": ext.get("KHR_materials_clearcoat", {}).get("clearcoatFactor"),
             "clearcoat_roughness": ext.get("KHR_materials_clearcoat", {}).get("clearcoatRoughnessFactor"),
             "sheen": ext.get("KHR_materials_sheen"),
+            "alpha_mode": m.get("alphaMode", "OPAQUE"),
+            "extras": m.get("extras") or {},
         }
         out[m.get("name")] = d
     return out
@@ -742,6 +754,7 @@ def build_cats(M):
         gltf_mats = read_glb_materials(os.path.join(CATS_SRC, src_name + ".glb"))
         # --- materials, routed by the glTF material data: sheen -> Cloth, clearcoat -> ClearCoat, else textured lit
         mats = list(skm.get_editor_property("materials"))
+        shell_slots = []
         for i, sm in enumerate(mats):
             src = sm.get_editor_property("material_interface")
             slot = str(sm.get_editor_property("material_slot_name"))
@@ -749,15 +762,30 @@ def build_cats(M):
             if g is None or src is None:
                 warn("%s: slot %s has no glTF material" % (name, slot))
                 continue
-            # untextured (whiskers: a constant colour) -> plain textured-lit master, as the earlier builds routed them
-            parent = (M["cloth"] if g["sheen"] is not None else M["eye"] if g["clearcoat"] is not None
+            # untextured (whiskers: a constant colour) -> plain textured-lit master, as the earlier builds routed them;
+            # alpha-cut (fur cards: glTF alphaMode BLEND / MASK) -> the fur-card master, whatever else the slot has;
+            # fur shells (tools/cats/shells.py tags the materials: extras cat_fur = "shell" for the layers, "base" for
+            # layer 0, the furred coat itself) -> the shell master
+            fur = g["extras"].get("cat_fur")
+            shell = fur == "shell"
+            parent = (M["furshell"] if fur in ("shell", "base") else M["furcards"] if g["alpha_mode"] != "OPAQUE" else
+                      M["cloth"] if g["sheen"] is not None else M["eye"] if g["clearcoat"] is not None
                       else M["coatspec"] if g["base_tex"] else M["opaque"])
             mi = LIB.make_instance_from(src, parent, "%s/MI_%s" % (dest, slot))
             apply_gltf_material(mi, g, dest, name)
             unreal.MaterialEditingLibrary.update_material_instance(mi)
             sm.set_editor_property("material_interface", mi)
             mats[i] = sm
+            if shell:
+                shell_slots.append(i)
         skm.set_editor_property("materials", mats)
+        # the shells are raster-only: no shadow (layer 0, the coat under them, casts it) and not in the ray-tracing scene (a
+        # skinned mesh is rebuilt there every frame, every Lumen ray into the cat tests all layers: ~3 ms); the path
+        # tracer shows the strand groom instead (Models/Cats/<cat>.fur, bound below, worn in the path tracer only)
+        for i in shell_slots:
+            n = LIB.set_skeletal_slot_flags(skm, i, False, False)
+            log("cat", name, "fur shells in slot", i, "- raster only (no shadow, no ray tracing) on", n, "section(s)")
+        REPORT["alignment"]["fur_shells_" + name] = len(shell_slots)
         # --- verification: paws on Z=0, ear height, forward axis from the reference pose
         mn, mx = LIB.get_skeletal_mesh_bounds(skm)
         head = LIB.get_ref_pose_bone_location(skm, "Head")
@@ -773,7 +801,19 @@ def build_cats(M):
             warn("%s paws not at Z=0 (min z %.2f)" % (name, mn.z))
         if not (28.0 <= mx.z - mn.z <= 42.0):
             warn("%s unexpected height %.1f cm" % (name, mx.z - mn.z))
+        # --- strand fur: Models/Cats/<cat>.fur (tools/cats/groom.py) -> Groom + its binding to this mesh
+        fur_src = os.path.join(CATS_SRC, src_name + ".fur")
+        groom = binding = None
+        if os.path.isfile(fur_src):
+            groom = LIB.import_cat_fur(fur_src, "%s/GR_%s_Fur" % (dest, name), M["furstrands"])
+            binding = LIB.bind_cat_fur(groom, skm, "%s/GB_%s_Fur" % (dest, name)) if groom else None
+            if groom is None or binding is None:
+                warn("%s: fur %s did not import / bind" % (name, fur_src))
         prof = LIB.build_cat_profile(cid, "%s/DA_%s" % (dest, name), skm, anims, dest)
+        prof.set_editor_property("fur", groom)
+        prof.set_editor_property("fur_binding", binding)
+        prof.set_editor_property("shell_fur", bool(shell_slots))
+        REPORT["alignment"]["fur_" + name] = (groom.get_path_name() if groom else None)
         n_clips = len(prof.get_editor_property("clips"))
         REPORT["counts"]["clips_" + name] = n_clips
         if n_clips < 27:

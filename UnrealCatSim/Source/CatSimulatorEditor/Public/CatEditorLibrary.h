@@ -18,6 +18,8 @@ class UTexture;
 class USkeletalMesh;
 class UAnimSequence;
 class UCatProfileDataAsset;
+class UGroomAsset;
+class UGroomBindingAsset;
 
 UENUM(BlueprintType)
 enum class ECatMasterMaterial : uint8
@@ -28,7 +30,7 @@ enum class ECatMasterMaterial : uint8
 	FoliageCurtain,     // TwoSidedFoliage, SubsurfaceColor = BaseColor * 0.65
 	CatCoatCloth,       // Cloth (Cheezit / Oreo)
 	CatCoatSpecular,    // DefaultLit, specular 0.12 (Tokoyami)
-	CatEye,             // ClearCoat: roughness 0.08, clear coat 0.35, clear coat roughness 0.03
+	CatEye,             // ClearCoat: roughness 0.08, clear coat 0.35, clear coat roughness 0.03; raster catchlight
 	VehiclePaint,       // ClearCoat car paint, colour from PerInstanceCustomData[0..2]
 	GrassTuft,          // two-sided foliage, wind + cat bending WPO from MPC_CatWorld
 	LandingRing,        // unlit translucent ring
@@ -38,8 +40,14 @@ enum class ECatMasterMaterial : uint8
 	ViewTransform,      // post-process, replaces the tonemapper: exposure, then Blender's view transform (AgX + look) from a baked 3D LUT strip
 	FabricSheen,        // DefaultLit textured master + Cycles microfibre sheen as an energy-conserving view-dependent layer
 	FrostedPanePT,      // path-tracer twin of the frosted window: masked TwoSidedFoliage (Lambertian transmission), camera/glossy rays only
-	Principled          // Blender Principled BSDF from materials.json: every input Factor x dot(Tex, Mask), no static switches;
+	Principled,         // Blender Principled BSDF from materials.json: every input Factor x dot(Tex, Mask), no static switches;
 	                    // blend mode / two-sided / shading model (ClearCoat, TwoSidedFoliage, Subsurface) per instance override
+	CatFurCards,        // alpha-cut fur cards on a cat: masked + temporal dither, TwoSidedFoliage (light through), coat normal on both faces,
+	                    // colour = strand atlas x vertex colour (the coat under the card), no shadow casting
+	CatFurStrands,      // strand fur (Groom): Hair shading model, colour = the groom's per-vertex colour x tint, saturation / gain
+	CatFurDenoise,      // post-process before DOF / TSR: depth-aware 5x5 blur on the fur pixels only (groom custom depth)
+	CatFurShell         // shell fur (tools/cats/shells.py): masked layers, strands drawn from the root position in UV1/UV2,
+	                    // coat colour darker at the root, paler at the tip; solid lower layers where the strands get sub-pixel
 };
 
 UCLASS()
@@ -91,9 +99,27 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
 	static UCatProfileDataAsset* BuildCatProfile(ECatId Cat, const FString& AssetPath, USkeletalMesh* Mesh, const TArray<UAnimSequence*>& Anims, const FString& AnimationFolder);
 
+	/** Builds (or rebuilds in place) a Groom asset at AssetPath from a .fur file written by tools/cats/groom.py
+	 *  (curves already in the skeletal mesh's space, cm; per-vertex width and colour, per-curve root UV and clump):
+	 *  one hair group, strands geometry, skinned binding, no simulation, ray-tracing geometry on (path tracer and
+	 *  ray-traced shadows see the hair), Material on the group. Returns null (and logs) on a bad file. */
+	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
+	static UGroomAsset* ImportCatFur(const FString& FurFile, const FString& AssetPath, UMaterialInterface* Material);
+
+	/** Creates (or replaces) the binding of Groom to Mesh at AssetPath and builds it (each root to its triangle). */
+	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
+	static UGroomBindingAsset* BindCatFur(UGroomAsset* Groom, USkeletalMesh* Mesh, const FString& AssetPath);
+
 	/** Reference-pose component-space bone location (cm). */
 	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
 	static FVector GetRefPoseBoneLocation(USkeletalMesh* Mesh, FName Bone);
+
+	/** Shadow casting and ray-tracing visibility of the skeletal mesh sections that use material slot SlotIndex (every
+	 *  LOD); rebuilds the mesh. Fur shells: 16 masked layers in every shadow pass for a shadow the coat under them
+	 *  already casts, and in the ray-tracing scene (rebuilt every frame for a skinned mesh, every Lumen ray into the cat
+	 *  testing all layers: ~3 ms measured). Returns the number of sections changed. */
+	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
+	static int32 SetSkeletalSlotFlags(USkeletalMesh* Mesh, int32 SlotIndex, bool bCastShadow, bool bVisibleInRayTracing);
 
 	/** Imported bounds of a skeletal mesh (min/max, cm). */
 	UFUNCTION(BlueprintCallable, Category = "CatSim|Editor")
