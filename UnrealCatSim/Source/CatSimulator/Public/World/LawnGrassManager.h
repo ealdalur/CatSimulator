@@ -56,6 +56,9 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Grass") int32 GetNumInstances() const;
 	/** Low graphics level: half the draw distance, no shadows, not in the ray-tracing scene. */
 	void SetReducedDetail(bool bReduced);
+	/** The family whose lawn the hit is (INDEX_NONE: not a lawn); Prefer breaks a tie between families that share
+	 *  a physical material when the hit has no face index. */
+	int32 LawnFamily(const FHitResult& Hit, int32 Prefer) const;
 
 	virtual void Tick(float DeltaSeconds) override;
 	virtual bool ShouldTickIfViewportsOnly() const override { return false; }
@@ -64,9 +67,6 @@ protected:
 	virtual void BeginPlay() override;
 
 private:
-	/** The family whose lawn the hit is (INDEX_NONE: not a lawn); Prefer breaks a tie between families that share
-	 *  a physical material when the hit has no face index. */
-	int32 LawnFamily(const FHitResult& Hit, int32 Prefer) const;
 	UHierarchicalInstancedStaticMeshComponent* MakePatchComponent(UStaticMesh* Mesh, UMaterialInterface* Material, int32 Index);
 	float WindTime = 0.f;
 	bool bReducedDetail = false;

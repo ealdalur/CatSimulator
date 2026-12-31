@@ -4,7 +4,7 @@ Cat Simulator - headless Blender -> Unreal Engine 5.9 asset pipeline.
 Usage (from the repository root, never modifies the source .blend):
 
     blender.exe -b Models/House/house_replica.blend --python tools/export_to_unreal.py -- \
-        [--out UnrealCatSim/RawImports] [--steps all|sky,hero,doors,props,instances,lawns,meta,matfix,coplanar]
+        [--out UnrealCatSim/RawImports] [--steps all|sky,hero,doors,props,instances,lawns,meta,matfix,coplanar,stairs,lawncuts]
         [--veh-tris 200000]
 
 Outputs (all relative to --out):
@@ -81,7 +81,7 @@ def parse_args():
     opts["out"] = os.path.join(root, opts["out"]) if not os.path.isabs(opts["out"]) else opts["out"]
     steps = opts["steps"].split(",")
     if "all" in steps:
-        steps = ["lightpath", "sky", "hero", "doors", "props", "instances", "lawns", "meta"]
+        steps = ["lightpath", "sky", "hero", "doors", "props", "instances", "lawns", "stairs", "meta"]
     opts["steps"] = set(steps)
     return opts
 
@@ -2084,6 +2084,11 @@ def eval_mesh(obj, matrix, keep=None):
         normalise_material(m)
     # one UV layer named UVMap carrying every material's real texture mapping (see bake_texture_coords)
     bake_texture_coords(me, obj)
+    if obj.name in LAWN_CUTS:
+        _cut_lawn(me, obj, LAWN_CUTS[obj.name])
+        if len(me.polygons) == 0:
+            bpy.data.meshes.remove(me)
+            return None
     if keep in ("T", "O"):
         want = keep == "T"
         bm = bmesh.new()
@@ -2100,6 +2105,264 @@ def eval_mesh(obj, matrix, keep=None):
     if matrix.determinant() < 0:
         me.flip_normals()
     return me
+
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Lawns through interiors: the source's yard lawn slabs run on under the neighbourhood houses, 0.5-6 cm above their
+# floors, so inside those houses the floor is lawn (and the game grew grass on it). Found from the geometry, no names:
+# a lawn face (a surface the grass grows on) a few cm above another object's up-facing, non-lawn face (a floor) that
+# has a ceiling or a roof (a down-facing face) 1.5-8 m over it. The export copy of the lawn is cut along those floors'
+# outline and loses its faces inside; the source is not touched.
+# ----------------------------------------------------------------------------------------------------------------------
+INTERIOR_GAP = 0.08          # m: a lawn up to this far above a floor runs through it
+INTERIOR_CEIL = (2.0, 8.0)   # m over that floor: a ceiling or roof underside (not a garden wall's cap, ~1.6 m)
+INTERIOR_AROUND = 1.2        # m: ...that goes on this far out on all 4 sides (not the eaves or a window sill)
+INTERIOR_WALLS = (6, 12.0)   # ...and 6 of 8 level rays 1 m over the floor meet something within 12 m (walled in;
+                             # rooms leak a ray or two through their windows and doorways)
+INTERIOR_SHARE = 0.6         # share of a floor face's sample points that must be indoors (a slab that runs on
+                             # under a house and its yards is not a floor)
+LAWN_CUTS = {}               # lawn object name -> [dict(z, poly [(x, y)...], floor)] world-space floor faces
+_SURF_HITS = {}              # blade objects (names) -> (hits, surfaces)
+
+
+def blade_family_surfaces(members, geo):
+    """(hits, surfaces) for a family of blade meshes: _surface_hits, and the materials with >= 10 % of them."""
+    key = tuple(sorted(o.name for o in members))
+    if key not in _SURF_HITS:
+        hits = _surface_hits(members, geo)
+        tot = max(1, sum(hits.values()))
+        _SURF_HITS[key] = (hits, sorted(m for m, c in hits.items() if c >= 0.1 * tot))
+    return _SURF_HITS[key]
+
+
+def lawn_surface_materials(geo):
+    fams = defaultdict(list)
+    for o in geo:
+        if is_grass_blades(o):
+            fams[tuple(grass_blades(o)["materials"])].append(o)
+    out = set()
+    for members in fams.values():
+        out.update(blade_family_surfaces(members, geo)[1])
+    return out
+
+
+def _ceiling_over(dg, p, skip):
+    """First down-facing face INTERIOR_CEIL[0]..[1] over p on a rendered object not in skip: (name, height) or None."""
+    o, d = p.copy(), Vector((0.0, 0.0, 1.0))
+    for _ in range(24):
+        h = p.z + INTERIOR_CEIL[1] - o.z
+        if h <= 0:
+            return None
+        ok, loc, nrm, _i, ob, _m = SCENE.ray_cast(dg, o, d, distance=h)
+        if not ok:
+            return None
+        src = getattr(ob, "original", ob)
+        if (not src.hide_render and src.name not in skip and nrm.z < -0.5
+                and loc.z - p.z >= INTERIOR_CEIL[0]):
+            return src.name, loc.z - p.z
+        o = loc + d * 1e-3
+    return None
+
+
+def _hits(dg, o, d, dist):
+    """Anything rendered along the ray."""
+    o = o.copy()
+    for _ in range(24):
+        if dist <= 0:
+            return False
+        ok, loc, _n, _i, ob, _m = SCENE.ray_cast(dg, o, d, distance=dist)
+        if not ok:
+            return False
+        if not getattr(ob, "original", ob).hide_render:
+            return True
+        dist -= (loc - o).length + 1e-3
+        o = loc + d * 1e-3
+    return False
+
+
+def _interior(dg, c, skip):
+    """Floor point c is inside a building: under a ceiling that goes on around it, and walled in."""
+    up = Vector((0, 0, INTERIOR_GAP + 0.01))
+    if _ceiling_over(dg, c + up, skip) is None:
+        return None
+    a = INTERIOR_AROUND
+    if any(_ceiling_over(dg, c + up + Vector((dx, dy, 0)), skip) is None
+           for dx, dy in ((a, 0), (-a, 0), (0, a), (0, -a))):
+        return None
+    walls = sum(_hits(dg, c + Vector((0, 0, 1.0)), Vector((math.cos(k * math.pi / 4), math.sin(k * math.pi / 4), 0)),
+                      INTERIOR_WALLS[1]) for k in range(8))
+    if walls < INTERIOR_WALLS[0]:
+        return None
+    return _ceiling_over(dg, c + up, skip)
+
+
+def _mesh_world(o, dg):
+    me = bpy.data.meshes.new_from_object(o.evaluated_get(dg), preserve_all_data_layers=False, depsgraph=dg)
+    me.transform(o.matrix_world)
+    return me
+
+
+def lawn_interior_cuts(geo):
+    """Fills LAWN_CUTS (applied by eval_mesh) and returns the report (Manifests/_lawn_cuts.json)."""
+    from mathutils.bvhtree import BVHTree
+    t0 = time.time()
+    LAWN_CUTS.clear()
+    surf = lawn_surface_materials(geo)
+    dg = depsgraph()
+    meshes = [o for o in geo if o.type == "MESH" and not is_grass_blades(o)]
+    slots = {o.name: [s.material.name if s.material else "" for s in o.material_slots] or [""] for o in meshes}
+    lawns = [o for o in meshes if any(n in surf for n in slots[o.name])]
+    lawn_names = {o.name for o in lawns}
+    boxes = {o.name: world_bbox(o) for o in meshes}
+    report, cache, indoor = [], {}, {}
+    for L in lawns:
+        lmn, lmx = boxes[L.name]
+        cands = [g for g in meshes if g.name not in lawn_names and boxes[g.name][0].x < lmx.x and boxes[g.name][1].x > lmn.x
+                 and boxes[g.name][0].y < lmx.y and boxes[g.name][1].y > lmn.y
+                 and boxes[g.name][0].z <= lmx.z and boxes[g.name][1].z >= lmn.z - INTERIOR_GAP]
+        if not cands:
+            continue
+        lme = _mesh_world(L, dg)
+        ls = slots[L.name]
+        tris = [(tuple(p.vertices), ) for p in lme.polygons
+                if ls[min(p.material_index, len(ls) - 1)] in surf and abs(p.normal.z) > 0.5]
+        if not tris:
+            bpy.data.meshes.remove(lme)
+            continue
+        tree = BVHTree.FromPolygons([v.co.copy() for v in lme.vertices], [t[0] for t in tris])
+        bpy.data.meshes.remove(lme)
+        foot, per_floor = [], defaultdict(float)
+        for g in cands:
+            if g.name not in cache:
+                me = _mesh_world(g, dg)
+                gs = slots[g.name]
+                faces = []
+                for p in me.polygons:
+                    if p.normal.z > 0.95 and gs[min(p.material_index, len(gs) - 1)] not in surf and p.area > 1e-4:
+                        faces.append((p.center.copy(), [tuple(me.vertices[v].co) for v in p.vertices], p.area))
+                cache[g.name] = faces
+                bpy.data.meshes.remove(me)
+            for c, verts, area in cache[g.name]:
+                if not lmn.z - INTERIOR_GAP <= c.z <= lmx.z:
+                    continue
+                # the floor face where it is under this lawn: its centre, or points over the overlap (a lawn may only
+                # reach a little way into a room, at a garage door)
+                fx0, fx1 = max(min(v[0] for v in verts), lmn.x), min(max(v[0] for v in verts), lmx.x)
+                fy0, fy1 = max(min(v[1] for v in verts), lmn.y), min(max(v[1] for v in verts), lmx.y)
+                if fx0 > fx1 or fy0 > fy1:
+                    continue
+                poly = [(v[0], v[1]) for v in verts]
+                pts = [c] if (lmn.x <= c.x <= lmx.x and lmn.y <= c.y <= lmx.y) else []
+                nx, ny = min(12, int((fx1 - fx0) / 0.25) + 1), min(12, int((fy1 - fy0) / 0.25) + 1)
+                pts += [Vector((fx0 + (fx1 - fx0) * (i + 0.5) / nx, fy0 + (fy1 - fy0) * (j + 0.5) / ny, c.z))
+                        for i in range(nx) for j in range(ny)]
+                hit = None
+                for q in pts:
+                    if q is not c and not _inside(q.x, q.y, poly):
+                        continue
+                    h = tree.ray_cast(q + Vector((0, 0, 1e-3)), Vector((0, 0, 1)), INTERIOR_GAP)
+                    if h[0] is not None:
+                        hit = h
+                        break
+                if hit is None:
+                    continue  # no lawn over it, or one in its plane (a z-fighting pair, not a lawn through a room)
+                # is the face a room's floor: its centre and a 3x3 spread over all of it, mostly indoors
+                ax0, ax1 = min(v[0] for v in verts), max(v[0] for v in verts)
+                ay0, ay1 = min(v[1] for v in verts), max(v[1] for v in verts)
+                spread = [c] + [Vector((ax0 + (ax1 - ax0) * (i + 0.5) / 3, ay0 + (ay1 - ay0) * (j + 0.5) / 3, c.z))
+                                for i in range(3) for j in range(3)]
+                spread = [q for q in spread if q is c or _inside(q.x, q.y, poly)]
+                key = (g.name, round(c.x, 3), round(c.y, 3), round(c.z, 3))
+                if key not in indoor:
+                    res = [_interior(dg, q, lawn_names) for q in spread]
+                    good = [r for r in res if r is not None]
+                    indoor[key] = good[0] if len(good) >= INTERIOR_SHARE * len(res) else None
+                ceil = indoor[key]
+                if ceil is None:
+                    continue
+                foot.append(dict(z=c.z, gap=hit[3], poly=[(v[0], v[1]) for v in verts], floor=g.name, ceiling=ceil[0]))
+                per_floor[(g.name, ceil[0])] += area
+        if foot:
+            LAWN_CUTS[L.name] = foot
+            report.append(dict(lawn=L.name, faces=len(foot), area_m2=round(sum(per_floor.values()), 2),
+                               gap_cm=[round(min(f["gap"] for f in foot) * 100, 1), round(max(f["gap"] for f in foot) * 100, 1)],
+                               floors=[dict(floor=k[0], under=k[1], area_m2=round(a, 2)) for k, a in sorted(per_floor.items(), key=lambda kv: -kv[1])]))
+    log("  lawn cuts: %d lawns run through interiors, %.0f m2 of floor uncovered (%.0f s)"
+        % (len(report), sum(r["area_m2"] for r in report), time.time() - t0))
+    return dict(note="lawn faces dropped from the export copy where they lie 0.1-%g cm over a floor face that is "
+                     "mostly (%g of its sample points) indoors: under a ceiling %g-%g m up that goes on %g m out on all "
+                     "4 sides, and walled in (%d of 8 level rays within %g m); the source is untouched"
+                     % (INTERIOR_GAP * 100, INTERIOR_SHARE, INTERIOR_CEIL[0], INTERIOR_CEIL[1], INTERIOR_AROUND,
+                        INTERIOR_WALLS[0], INTERIOR_WALLS[1]),
+                lawn_materials=sorted(surf), lawns=report)
+
+
+def _inside(px, py, poly):
+    j, c = len(poly) - 1, False
+    for i in range(len(poly)):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if (yi > py) != (yj > py) and px < (xj - xi) * (py - yi) / (yj - yi) + xi:
+            c = not c
+        j = i
+    return c
+
+
+def _cut_lawn(me, obj, foot):
+    """Split the lawn faces of me (object space of obj) along the outline of the floors in foot and drop the ones over
+    them (lawn faces from INTERIOR_GAP above down to 30 cm below the floor: the slab's top and its underside)."""
+    mw = obj.matrix_world
+    me.transform(mw)
+    names = [m.name if m else "" for m in me.materials]
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    lawn_mi = {i for i, n in enumerate(names) if n in LAWN_SURF}
+    # the outline: floor-face edges not shared by two floor faces (rounded to 0.1 mm)
+    cnt = defaultdict(int)
+    q = lambda v: (round(v[0], 4), round(v[1], 4))
+    for f in foot:
+        P = f["poly"]
+        for i in range(len(P)):
+            a, b = q(P[i]), q(P[(i + 1) % len(P)])
+            if a != b:
+                cnt[(min(a, b), max(a, b))] += 1
+    edges = [e for e, c in cnt.items() if c == 1]
+    for (a, b) in edges:
+        x0, x1, y0, y1 = min(a[0], b[0]) - 0.01, max(a[0], b[0]) + 0.01, min(a[1], b[1]) - 0.01, max(a[1], b[1]) + 0.01
+        sel = []
+        for fc in bm.faces:
+            if fc.material_index not in lawn_mi:
+                continue
+            xs = [v.co.x for v in fc.verts]
+            ys = [v.co.y for v in fc.verts]
+            if min(xs) <= x1 and max(xs) >= x0 and min(ys) <= y1 and max(ys) >= y0:
+                sel.append(fc)
+        if not sel:
+            continue
+        geom = list({e for fc in sel for e in fc.edges}) + list({v for fc in sel for v in fc.verts}) + sel
+        nrm = Vector((-(b[1] - a[1]), b[0] - a[0], 0.0))
+        if nrm.length < 1e-6:
+            continue
+        bmesh.ops.bisect_plane(bm, geom=geom, plane_co=Vector((a[0], a[1], 0.0)), plane_no=nrm.normalized(), dist=1e-5)
+    drop = []
+    for fc in bm.faces:
+        if fc.material_index not in lawn_mi or abs(fc.normal.z) < 0.5:
+            continue
+        c = fc.calc_center_median()
+        for f in foot:
+            if f["z"] - 0.30 <= c.z <= f["z"] + INTERIOR_GAP + 0.01 and _inside(c.x, c.y, f["poly"]):
+                drop.append(fc)
+                break
+    if drop:
+        bmesh.ops.delete(bm, geom=drop, context="FACES")
+    bm.to_mesh(me)
+    bm.free()
+    me.transform(mw.inverted_safe())
+    UV_STATS["lawn_faces_cut"] = UV_STATS.get("lawn_faces_cut", 0) + len(drop)
+
+
+LAWN_SURF = set()
 
 
 def tris_of(me):
@@ -3331,10 +3594,8 @@ def export_grass_and_lawns(geo):
             edge.append(nq)
         allh = np.concatenate([grass_blades(o)["height"] for o in members])
         t1 = time.time()
-        hits = _surface_hits(members, geo)
+        hits, surfaces = blade_family_surfaces(members, geo)
         log("  grass: surfaces under %d blade meshes sampled (%.0f s)" % (len(members), time.time() - t1))
-        tot = max(1, sum(hits.values()))
-        surfaces = sorted(m for m, c in hits.items() if c >= 0.1 * tot)
         for s in surfaces:
             surf_owner.setdefault(s, fname)
         families.append(dict(name=fname, blade_materials=mats, colors=[_blade_color(m) for m in mats],
@@ -3600,6 +3861,188 @@ def bake_sky():
 # ----------------------------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------------------------
+# ----------------------------------------------------------------------------------------------
+# Stairs: one invisible ramp per flight for the cats' movement capsule (paws and body tilt still trace the real steps)
+# ----------------------------------------------------------------------------------------------
+STAIR_TREAD_DEPTH = (0.12, 0.50)   # m, a tread's short side
+STAIR_TREAD_WIDTH = (0.35, 4.00)   # m, its long side
+STAIR_RISE = (0.08, 0.26)          # m between consecutive treads
+STAIR_RUN = (0.10, 0.55)           # m between consecutive treads' centres, along the flight
+STAIR_RAMP_THICK = 0.04            # m, the ramp box under its walking surface
+
+
+def _stair_treads(geo):
+    """Tread candidates from the geometry: up-facing, connected, rectangular patches of one height whose short side is
+    a tread's depth. World space (Blender)."""
+    import numpy as np
+    dg = depsgraph()
+    out = []
+    for o in geo:
+        if o.type != "MESH" or is_grass_blades(o):
+            continue
+        e = o.evaluated_get(dg)
+        try:
+            m = e.to_mesh()
+        except RuntimeError:
+            continue
+        try:
+            n = len(m.polygons)
+            if n == 0:
+                continue
+            mw = np.array(o.matrix_world)
+            nrm = np.zeros(n * 3, np.float32); m.polygons.foreach_get("normal", nrm)
+            nrm = nrm.reshape(-1, 3) @ np.linalg.inv(mw[:3, :3])  # inverse transpose, row vectors
+            nrm /= np.linalg.norm(nrm, axis=1, keepdims=True) + 1e-12
+            up = np.nonzero(nrm[:, 2] > 0.97)[0]
+            if len(up) == 0:
+                continue
+            nv = len(m.vertices)
+            co = np.zeros(nv * 3, np.float32); m.vertices.foreach_get("co", co)
+            co = co.reshape(-1, 3) @ mw[:3, :3].T + mw[:3, 3]
+            ls = np.zeros(n, np.int32); m.polygons.foreach_get("loop_start", ls)
+            lt = np.zeros(n, np.int32); m.polygons.foreach_get("loop_total", lt)
+            lv = np.zeros(len(m.loops), np.int32); m.loops.foreach_get("vertex_index", lv)
+            ar = np.zeros(n, np.float32); m.polygons.foreach_get("area", ar)
+            sc = abs(np.linalg.det(mw[:3, :3]))
+            # the faces' loops: edges between consecutive loop vertices, for connectivity within one height
+            fz = np.round(co[lv[ls[up]], 2] / 0.005).astype(np.int64)
+            for z in np.unique(fz):
+                fs = up[fz == z]
+                if ar[fs].sum() * sc < 0.03:
+                    continue
+                loops = np.concatenate([np.arange(ls[f], ls[f] + lt[f]) for f in fs])
+                nxt = np.concatenate([np.roll(np.arange(ls[f], ls[f] + lt[f]), -1) for f in fs])
+                lab = _loose_parts(np.stack([lv[loops], lv[nxt]], 1), nv)
+                flab = lab[lv[ls[fs]]]
+                for L in np.unique(flab):
+                    pf = fs[flab == L]
+                    vi = np.unique(np.concatenate([lv[ls[f]:ls[f] + lt[f]] for f in pf]))
+                    xy = co[vi, :2]
+                    c = xy.mean(0)
+                    w, V = np.linalg.eigh(np.cov((xy - c).T) + np.eye(2) * 1e-9)
+                    u, v = V[:, 0], V[:, 1]  # short axis, long axis
+                    if u[0] < -1e-3 or (abs(u[0]) <= 1e-3 and u[1] < 0):
+                        u = -u  # one sign for every tread (eigh's is arbitrary): the flight's direction comes from the links
+                    pu, pv = (xy - c) @ u, (xy - c) @ v
+                    depth, width = pu.max() - pu.min(), pv.max() - pv.min()
+                    area = ar[pf].sum() * sc
+                    if not (STAIR_TREAD_DEPTH[0] <= depth <= STAIR_TREAD_DEPTH[1] and STAIR_TREAD_WIDTH[0] <= width <= STAIR_TREAD_WIDTH[1]):
+                        continue
+                    if area < 0.6 * depth * width:
+                        continue
+                    cc = c + u * 0.5 * (pu.max() + pu.min()) + v * 0.5 * (pv.max() + pv.min())
+                    out.append(dict(obj=o.name, z=float(co[vi, 2].mean()), c=cc, u=u, v=v, depth=float(depth), width=float(width)))
+        finally:
+            e.to_mesh_clear()
+    return out
+
+
+def _floor_z(x, y, z_from, z_expect, tol=0.06):
+    """Height of the surface under (x, y) cast down from z_from when it is within tol of z_expect, else None."""
+    hit, loc, nrm, _i, _o, _m = SCENE.ray_cast(depsgraph(), Vector((x, y, z_from)), Vector((0, 0, -1)), distance=1.0)
+    if hit and nrm.z > 0.7 and abs(loc.z - z_expect) <= tol:
+        return loc.z
+    return None
+
+
+def export_stairs(geo):
+    """Stair flights found from the geometry (no names): chains of at least two treads, each one rise up and one run on
+    along a common direction. Each flight gets a ramp through its nosings - a box the game gives only to the cats'
+    movement capsule, walkable up to the flight's slope - and its bottom / top points for the motion probe."""
+    import numpy as np
+    t0 = time.time()
+    tr = _stair_treads(geo)
+    log("stairs: %d tread candidates (%.0f s)" % (len(tr), time.time() - t0))
+    cells = defaultdict(list)
+    for i, t in enumerate(tr):
+        cells[(int(t["c"][0] // 1.0), int(t["c"][1] // 1.0))].append(i)
+    nxt = {}
+    for i, a in enumerate(tr):
+        best = None
+        cx, cy = int(a["c"][0] // 1.0), int(a["c"][1] // 1.0)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for j in cells.get((cx + dx, cy + dy), ()):
+                    b = tr[j]
+                    dz = b["z"] - a["z"]
+                    if not (STAIR_RISE[0] <= dz <= STAIR_RISE[1]) or abs(float(a["u"] @ b["u"])) < 0.97:
+                        continue
+                    d = b["c"] - a["c"]
+                    along, side = float(d @ a["u"]), float(d @ a["v"])
+                    if not (STAIR_RUN[0] <= abs(along) <= STAIR_RUN[1]) or abs(side) > 0.25 * min(a["width"], b["width"]) + 0.05:
+                        continue
+                    score = abs(side) + 0.1 * dz
+                    if best is None or score < best[0]:
+                        best = (score, j, np.sign(along))
+        if best:
+            nxt[i] = (best[1], best[2])
+    has_prev = {j for j, _s in nxt.values()}
+    flights, used = [], set()
+    for i in range(len(tr)):
+        if i in has_prev or i not in nxt or i in used:
+            continue
+        chain, sgn = [i], nxt[i][1]
+        while chain[-1] in nxt and nxt[chain[-1]][1] == sgn and nxt[chain[-1]][0] not in used and len(chain) < 60:
+            chain.append(nxt[chain[-1]][0])
+        used.update(chain)
+        T = [tr[k] for k in chain]
+        u = T[0]["u"] * sgn
+        rises = np.diff([t["z"] for t in T])
+        runs = np.array([float((T[k + 1]["c"] - T[k]["c"]) @ u) for k in range(len(T) - 1)])
+        rise, run = float(np.median(rises)), float(np.median(runs))
+        # three treads at least: one or two steps (stoops, furniture) are the capsule's own step-up
+        if len(T) < 3 or np.abs(rises - rise).max() > 0.02 or np.abs(runs - run).max() > 0.04 or run <= 0:
+            continue
+        v = np.array([-u[1], u[0]])
+        o = T[0]["c"]
+        # nosings: each tread's lower edge along the flight
+        s_n = np.array([float((t["c"] - o) @ u) - 0.5 * t["depth"] for t in T])
+        z_n = np.array([t["z"] for t in T])
+        k = rise / run
+        c = float(np.max(z_n - k * s_n))  # the line through (or over) every nosing
+        lat_lo = max(float((t["c"] - o) @ v) - 0.5 * t["width"] for t in T) + 0.01
+        lat_hi = min(float((t["c"] - o) @ v) + 0.5 * t["width"] for t in T) - 0.01
+        if lat_hi - lat_lo < 0.25:
+            continue
+        lat = 0.5 * (lat_lo + lat_hi)
+        def at(s, z=0.0):
+            p = o + u * s + v * lat
+            return float(p[0]), float(p[1]), z
+        # the floor below the first tread and a landing above the last, when they are there
+        z_bot, z_top = z_n[0] - rise, z_n[-1] + rise
+        xb, yb, _ = at(s_n[0] - 0.7 * run)
+        floor = _floor_z(xb, yb, z_n[0] + 0.05, z_bot)
+        xt, yt, _ = at(s_n[-1] + T[-1]["depth"] + 0.25)
+        landing = _floor_z(xt, yt, z_top + 0.3, z_top)
+        # or a floor flush with the last tread (the upper storey's floor continues it)
+        flush = _floor_z(xt, yt, z_n[-1] + 0.1, z_n[-1], 0.03) if landing is None else None
+        zb = floor if floor is not None else z_n[0]
+        zt = landing if landing is not None else z_n[-1]
+        sb, st = (zb - c) / k, (zt - c) / k
+        L = math.hypot(st - sb, (zt - zb))
+        th = math.atan2(zt - zb, st - sb)
+        X = Vector((u[0] * math.cos(th), u[1] * math.cos(th), math.sin(th)))
+        Z = Vector((-u[0] * math.sin(th), -u[1] * math.sin(th), math.cos(th)))
+        Y = Z.cross(X)
+        top_mid = Vector(at(0.5 * (sb + st), 0.5 * (zb + zt)))
+        ctr = top_mid - Z * (0.5 * STAIR_RAMP_THICK)
+        M = Matrix((X, Y, Z)).transposed().to_4x4()
+        M.translation = ctr
+        tf = b2ue_transform(M)
+        bx, by, _ = at(sb - 0.35)
+        tx, ty, _ = at(st + 0.35) if landing is not None else at(s_n[-1] + T[-1]["depth"] + 0.25) if flush is not None \
+            else at(s_n[-1] + 0.5 * T[-1]["depth"])
+        flights.append(dict(
+            name="%s@%d" % (T[0]["obj"], len(flights)), treads=len(T), rise_cm=round(rise * 100, 1), run_cm=round(run * 100, 1),
+            slope_deg=round(math.degrees(th), 1), width_cm=round((lat_hi - lat_lo) * 100, 1), floor=floor is not None, landing="step" if landing is not None else "flush" if flush is not None else None,
+            ramp=dict(center_ue=tf["loc"], quat=tf["quat"], extent_cm=[round(L * 50, 2), round((lat_hi - lat_lo) * 50, 2), round(STAIR_RAMP_THICK * 50, 2)]),
+            bottom_ue=b2ue_pos((bx, by, zb)), top_ue=b2ue_pos((tx, ty, zt)), up_dir_ue=b2ue_dir((u[0], u[1], 0.0)),
+            sources=sorted({t["obj"] for t in T})[:4]))
+    write_json("stairs_manifest.json", dict(flights=flights))
+    log("stairs: %d flights (%d treads), slopes %s deg (%.0f s)" % (len(flights), sum(f["treads"] for f in flights),
+        sorted({round(f["slope_deg"]) for f in flights}), time.time() - t0))
+
+
 def write_name_rules_report():
     """The scene-structure rules that still rely on names (collections, object and template names) - the .blend has
     no other data for them: game zones, the vehicle templates (instanced like shrubs and figurines), grass blade
@@ -3662,7 +4105,7 @@ def main():
         import view_lut
         path, meta = view_lut.bake(SCENE, os.path.join(OUT, "ViewTransform"))
         log("  view transform LUT:", meta["view_transform"], "/", meta["look"], "->", os.path.relpath(path, OUT))
-    need_geo = OPT["steps"] & {"hero", "doors", "props", "instances", "lawns", "meta", "coplanar"}
+    need_geo = OPT["steps"] & {"hero", "doors", "props", "instances", "lawns", "meta", "coplanar", "stairs", "lawncuts"}
     if not need_geo:
         return
     geo, veh, tpl = all_scene_geometry()
@@ -3674,6 +4117,18 @@ def main():
         with open(os.path.join(OUT, "Manifests", "_coplanar.json"), "w", encoding="utf-8") as f:
             json.dump(rep, f, indent=1)
         if OPT["steps"] == {"coplanar"}:
+            return
+    if "stairs" in OPT["steps"]:
+        export_stairs(geo)
+        if OPT["steps"] == {"stairs"}:
+            return
+    if OPT["steps"] & {"hero", "instances", "lawns", "lawncuts"}:
+        rep = lawn_interior_cuts(geo)
+        LAWN_SURF.clear()
+        LAWN_SURF.update(rep["lawn_materials"])
+        with open(os.path.join(OUT, "Manifests", "_lawn_cuts.json"), "w", encoding="utf-8") as f:
+            json.dump(rep, f, indent=1)
+        if OPT["steps"] == {"lawncuts"}:
             return
     excluded = set()
     excluded |= export_doors(geo)

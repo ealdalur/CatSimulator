@@ -13,6 +13,16 @@ bool CatCollision::FixesEnabled()
 	return CVarCatCollisionFixes.GetValueOnGameThread() != 0;
 }
 
+static TAutoConsoleVariable<int32> CVarCatMotionFixes(
+	TEXT("cat.MotionFixes"), 1,
+	TEXT("1: the cats walk up and down stairs on invisible ramps (paws still on the steps), tilt the body from fixed ground samples, ")
+	TEXT("and the camera's height glides, it eases back out after a collision and it keeps out of the cat. 0: the old behaviour."));
+
+bool CatMotion::FixesEnabled()
+{
+	return CVarCatMotionFixes.GetValueOnGameThread() != 0;
+}
+
 namespace CatClips
 {
 	static const TCHAR* GClipNames[] = {

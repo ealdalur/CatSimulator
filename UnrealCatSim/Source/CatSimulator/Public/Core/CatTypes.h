@@ -77,6 +77,13 @@ namespace CatCollision
 	CATSIMULATOR_API bool FixesEnabled();
 }
 
+namespace CatMotion
+{
+	/** cat.MotionFixes (default 1): stair ramps for the movement capsule, body tilt from fixed ground samples, the camera's
+	 *  smoothed height, its eased collision recovery and its keep-out around the cat. 0 restores the old behaviour. */
+	CATSIMULATOR_API bool FixesEnabled();
+}
+
 /** High-level behaviour posture that the anim instance maps to clips. */
 UENUM(BlueprintType)
 enum class ECatPosture : uint8

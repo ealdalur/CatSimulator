@@ -183,6 +183,10 @@ public:
 	/** Shell fur on screen (the profile's mesh has shell layers) that the subsystem's Lumen fur filter should soften. */
 	bool WantsFurFilter() const;
 
+	/** Distance (cm) from P to the surface of the cat's body - capsule, head and haunches as swept spheres, ears and a
+	 *  little fur - negative inside it. The camera keeps out of it. */
+	float CameraClearanceAt(const FVector& P) const;
+
 protected:
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type Reason) override;

@@ -7,6 +7,7 @@
 #include "CatPawSwipeComponent.h"
 #include "CatCombatComponent.h"
 #include "CatSocialComponent.h"
+#include "CatSpringArmComponent.h"
 #include "CatSynthComponent.h"
 #include "CatEventSubsystem.h"
 #include "Camera/CameraComponent.h"
@@ -129,7 +130,7 @@ ACatCharacter::ACatCharacter(const FObjectInitializer& ObjectInitializer)
 	SK->SetAnimInstanceClass(UCatAnimInstance::StaticClass());
 	SK->SetAnimationMode(EAnimationMode::AnimationBlueprint);
 
-	CameraArm = CreateDefaultSubobject<USpringArmComponent>(TEXT("CameraArm"));
+	CameraArm = CreateDefaultSubobject<UCatSpringArmComponent>(TEXT("CameraArm"));
 	CameraArm->SetupAttachment(RootComponent);
 	CameraArm->SetRelativeLocation(FVector(0, 0, 0.f));
 	CameraArm->TargetArmLength = ArmIndoor;
@@ -342,6 +343,28 @@ void ACatCharacter::FixMeshOrientation()
 	{
 		BodyClearance->MeasureBody(M, SK->GetRelativeTransform(), GetDefault<ACatCharacter>()->GetCapsuleComponent()->GetUnscaledCapsuleHalfHeight());
 	}
+}
+
+float ACatCharacter::CameraClearanceAt(const FVector& P) const
+{
+	const UCapsuleComponent* Cap = GetCapsuleComponent();
+	const float R = Cap->GetScaledCapsuleRadius();
+	const float H = Cap->GetScaledCapsuleHalfHeight();
+	const FVector A = Cap->GetComponentLocation();
+	const FVector Up(0.f, 0.f, FMath::Max(0.f, H - R));
+	float D = FMath::PointDistToSegment(P, A - Up, A + Up) - R;
+	if (BodyClearance)
+	{
+		FCatBodySphere Head, Rump;
+		BodyClearance->GetBodySpheres(Head, Rump);
+		D = FMath::Min(D, FMath::PointDistToSegment(P, Head.Start, Head.End) - Head.Radius);
+		D = FMath::Min(D, FMath::PointDistToSegment(P, Rump.Start, Rump.End) - Rump.Radius);
+		// the ears, over the head's front end
+		const float FeetZ = (float)A.Z - H;
+		const FVector Ears(Head.End.X, Head.End.Y, FeetZ + BodyClearance->GetEarTop() - 4.f);
+		D = FMath::Min(D, (float)FVector::Dist(P, Ears) - 5.f);
+	}
+	return D - 2.f; // fur
 }
 
 float ACatCharacter::MeasureForwardAlignment() const

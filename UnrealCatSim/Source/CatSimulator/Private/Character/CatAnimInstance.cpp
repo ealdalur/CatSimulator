@@ -7,6 +7,9 @@
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/World.h"
 #include "CollisionQueryParams.h"
+#include "CatTypes.h"
+#include "Engine/SkeletalMesh.h"
+#include "ReferenceSkeleton.h"
 
 // =============================================================================================
 // Game thread
@@ -346,7 +349,7 @@ void UCatAnimInstance::UpdateLocomotion(float Dt)
 	}
 }
 
-void UCatAnimInstance::UpdateProcedural(float Dt)
+void UCatAnimInstance::UpdateProceduralLegacy(float Dt)
 {
 	USkeletalMeshComponent* Mesh = GetSkelMeshComponent();
 	AActor* Owner = GetOwningActor();
@@ -426,6 +429,165 @@ void UCatAnimInstance::UpdateProcedural(float Dt)
 	Bank = FMath::FInterpTo(Bank, BankTarget, Dt, 6.f);
 
 	// head look-at
+	float YawT = 0.f, PitchT = 0.f;
+	if (bHasLookAt)
+	{
+		const FVector HeadW = Mesh->GetBoneLocation(TEXT("Head"));
+		const FVector D = LookAtTarget - HeadW;
+		if (!D.IsNearlyZero())
+		{
+			const FRotator R = D.Rotation();
+			YawT = FMath::Clamp(FMath::FindDeltaAngleDegrees(Owner->GetActorRotation().Yaw, R.Yaw), -55.f, 55.f);
+			PitchT = FMath::Clamp(R.Pitch, -25.f, 30.f);
+		}
+	}
+	HeadYaw = FMath::FInterpTo(HeadYaw, YawT, Dt, 6.f);
+	HeadPitch = FMath::FInterpTo(HeadPitch, PitchT, Dt, 6.f);
+}
+
+bool UCatAnimInstance::EnsureRefPaws()
+{
+	const USkeletalMeshComponent* Mesh = GetSkelMeshComponent();
+	const USkeletalMesh* M = Mesh ? Mesh->GetSkeletalMeshAsset() : nullptr;
+	if (!M)
+	{
+		return false;
+	}
+	if (RefPawMesh.Get() == M)
+	{
+		return true;
+	}
+	static const FName PawBones[4] = { TEXT("Paw_L"), TEXT("Paw_R"), TEXT("HindPaw_L"), TEXT("HindPaw_R") };
+	const FReferenceSkeleton& Ref = M->GetRefSkeleton();
+	for (int32 I = 0; I < 4; ++I)
+	{
+		int32 B = Ref.FindBoneIndex(PawBones[I]);
+		if (B == INDEX_NONE)
+		{
+			return false;
+		}
+		FTransform T = FTransform::Identity;
+		while (B != INDEX_NONE)
+		{
+			T = T * Ref.GetRefBonePose()[B];
+			B = Ref.GetParentIndex(B);
+		}
+		RefPawCS[I] = T.GetLocation();
+	}
+	RefPawMesh = M;
+	return true;
+}
+
+void UCatAnimInstance::UpdateProcedural(float Dt)
+{
+	if (!CatMotion::FixesEnabled())
+	{
+		UpdateProceduralLegacy(Dt);
+		return;
+	}
+	USkeletalMeshComponent* Mesh = GetSkelMeshComponent();
+	AActor* Owner = GetOwningActor();
+	UWorld* World = GetWorld();
+	if (!Mesh || !Owner || !World || !World->IsGameWorld() || !EnsureRefPaws() || Dt <= 0.f)
+	{
+		return;
+	}
+	static const FName PawBones[4] = { TEXT("Paw_L"), TEXT("Paw_R"), TEXT("HindPaw_L"), TEXT("HindPaw_R") };
+	// The body tilts onto the ground whenever it stands or walks on it; the paws reach for it only at low speed (a paw in
+	// mid-stride is in the air), faded over a speed range instead of switched at one speed.
+	const bool bGround = bEnableIK && !bFalling && (bLocomotionBase || CurrentBaseClip == ECatClip::Idle_Sit
+		|| CurrentBaseClip == ECatClip::Idle_Loaf || CurrentBaseClip == ECatClip::Idle_Stand);
+	TiltAlpha = FMath::FInterpTo(TiltAlpha, bGround ? 1.f : 0.f, Dt, 8.f);
+	const float PawWant = bGround ? 1.f - FMath::SmoothStep(60.f, 170.f, Speed) : 0.f;
+	IKAlpha = FMath::FInterpTo(IKAlpha, PawWant, Dt, 8.f);
+
+	const FTransform MeshTM = Mesh->GetComponentTransform();
+	const float FeetZ = MeshTM.GetLocation().Z;
+	const FVector Fwd = Owner->GetActorForwardVector().GetSafeNormal2D();
+	FCollisionQueryParams Q(SCENE_QUERY_STAT(CatPawIK), false, Owner);
+	// ground height under a point (cm, relative to the feet): a small sphere rolls over step edges instead of jumping
+	auto Ground = [&](const FVector& P, float Radius, float& OutZ)
+	{
+		FHitResult Hit;
+		const FVector Start(P.X, P.Y, FeetZ + 24.f);
+		const FVector End(P.X, P.Y, FeetZ - 34.f);
+		if (World->SweepSingleByChannel(Hit, Start, End, FQuat::Identity, ECC_Visibility, FCollisionShape::MakeSphere(Radius), Q)
+			&& !Hit.bStartPenetrating && Hit.ImpactNormal.Z > 0.3f)
+		{
+			OutZ = FMath::Clamp((float)(Hit.Location.Z - Radius) - FeetZ, -30.f, 14.f);
+			return true;
+		}
+		return false;
+	};
+
+	float PitchTarget = 0.f;
+	float DropTarget = 0.f;
+	float Residual[4] = { 0, 0, 0, 0 };
+	if (TiltAlpha > 0.01f)
+	{
+		// fixed sample points: the reference-pose paws carried by the actor (not the animated, tilted, IK'd paws), each
+		// end averaged over ~one tread so a staircase reads as its slope
+		const FVector FrontP = MeshTM.TransformPosition(0.5f * (RefPawCS[0] + RefPawCS[1]));
+		const FVector HindP = MeshTM.TransformPosition(0.5f * (RefPawCS[2] + RefPawCS[3]));
+		const float L = FMath::Max(12.f, (float)FVector::Dist2D(FrontP, HindP));
+		auto EndHeight = [&](const FVector& P, float& OutZ)
+		{
+			float Sum = 0.f;
+			int32 N = 0;
+			for (int32 K = -2; K <= 2; ++K)
+			{
+				float Z;
+				if (Ground(P + Fwd * (6.f * (float)K), 4.f, Z))
+				{
+					Sum += Z;
+					++N;
+				}
+			}
+			OutZ = N ? Sum / (float)N : 0.f;
+			return N > 0;
+		};
+		float Front = 0.f, Hind = 0.f;
+		const bool bF = EndHeight(FrontP, Front);
+		const bool bH = EndHeight(HindP, Hind);
+		if (bF && bH)
+		{
+			PitchTarget = FMath::Clamp(FMath::RadiansToDegrees(FMath::Atan2(Front - Hind, L)), -40.f, 40.f);
+		}
+		// per paw: the animated paw (its stride), onto the ground under it, less what the body tilt already gives it
+		const FVector Mid = 0.5f * (FrontP + HindP);
+		const float SinP = FMath::Sin(FMath::DegreesToRadians(PitchTarget));
+		float MinRes = 0.f;
+		for (int32 I = 0; I < 4; ++I)
+		{
+			const FVector PawW = Mesh->GetBoneLocation(PawBones[I]);
+			float Off = 0.f;
+			Ground(PawW, 2.5f, Off);
+			const float Along = FVector::DotProduct(PawW - Mid, Fwd);
+			Residual[I] = Off - Along * SinP;
+			MinRes = FMath::Min(MinRes, Residual[I]);
+		}
+		DropTarget = FMath::Clamp(-MinRes * 0.5f, 0.f, 12.f);
+		for (int32 I = 0; I < 4; ++I)
+		{
+			Residual[I] = FMath::Clamp(Residual[I] + DropTarget, -14.f, 10.f);
+		}
+	}
+	// critically damped springs with a rate cap: no overshoot, no snapping
+	auto Spring = [Dt](float& X, float& V, float Target, float Omega, float MaxRate)
+	{
+		const float Acc = Omega * Omega * (Target - X) - 2.f * Omega * V;
+		V = FMath::Clamp(V + Acc * Dt, -MaxRate, MaxRate);
+		X += V * Dt;
+	};
+	Spring(PelvisPitch, PitchVel, PitchTarget * TiltAlpha, 11.f, 160.f);
+	Spring(BodyDrop, DropVel, DropTarget * TiltAlpha, 11.f, 80.f);
+	for (int32 I = 0; I < 4; ++I)
+	{
+		PawOffset[I] = FMath::FInterpTo(PawOffset[I], Residual[I] * IKAlpha, Dt, 14.f);
+	}
+
+	const float BankTarget = bFalling ? 0.f : FMath::Clamp(YawRateDegPerSec * 0.018f, -8.f, 8.f) * FMath::Clamp(Speed / 200.f, 0.f, 1.f);
+	Bank = FMath::FInterpTo(Bank, BankTarget, Dt, 6.f);
 	float YawT = 0.f, PitchT = 0.f;
 	if (bHasLookAt)
 	{

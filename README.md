@@ -264,8 +264,7 @@ Every third door (176 of 528, about 45 min with both door cases):
 **Steps need headroom.** The body used to treat anything under step height (25 cm) in front of the nose as a step
 the capsule climbs. The neighbourhood's accent armchair (165 of them) has a front rail about 19 cm up under its
 seat: the capsule stopped at the seat and the nose stayed 12.8 cm inside the rail. A low edge is now a step only
-if a standing cat has headroom on top of it. Stair treads still are (cats still climb to the neighbours' upper
-floors); the armchair is a wall. `cat.StepHeadroom 0` restores the old test for comparisons; the wall, glass,
+if a standing cat has headroom on top of it. Stair treads still are; the armchair is a wall. `cat.StepHeadroom 0` restores the old test for comparisons; the wall, glass,
 ceiling, stand-up and cat cases measure the same either way.
 
 It logs how far the nose, head, ears, chest and haunches end up past the first surface, and whether the capsule
@@ -283,6 +282,68 @@ crossed the plane. The report goes to `Saved/CollisionProbe/report.json`. Off �
 Jumps at windows still touch the glass for a frame or two on impact (about 10 cm). At rest the overlap is 4 cm on
 average: a cat on a sill that keeps pushing into the window. The gameplay gates (perches, jump links, crawling
 under beds, doors, props, fights) pass the same either way.
+
+**Stairs, body tilt and the camera.** Four fixes, all behind `cat.MotionFixes` (default 1; 0 restores the old
+behaviour for comparisons):
+
+- **Stair ramps** (`UCatStairRampSubsystem`). The neighbourhood's 50 staircases have 20–22 cm risers on 17–24 cm
+  treads (43–52°). The narrowest treads are smaller than the cat's 20 cm capsule, and the tallest risers are within
+  1 cm of its 23 cm step limit, so the engine's step-up failed on them. The exporter's `stairs` step finds every
+  flight from the geometry, with no names: up-facing rectangular patches 12–50 cm deep that climb evenly (rise
+  8–26 cm, run 10–55 cm) in one direction, at least three treads. It writes `stairs_manifest.json` with 52 flights:
+  the 50 staircases and the hero house's two. At play start the game lays an invisible box through each flight's
+  nosings. Only the cats' movement capsule collides with it (object channel Pawn), and it is walkable up to its
+  slope + 8°. The paws (Visibility traces) still stand on the real steps, and the camera ignores the ramps.
+  `--steps stairs` runs only this step, in about a minute.
+- **Body tilt from fixed ground samples.** The tilt used to come from traces at the animated paws, which the tilt
+  itself moves. On a step edge the paws flipped between two heights every frame, and so did the body. It now samples
+  the ground under the reference-pose paws, carried by the actor. Each end of the body averages five small sphere
+  sweeps over about 24 cm, so a staircase reads as its slope. A critically damped spring with a rate cap moves the
+  tilt. The paws' own reach fades out between 60 and 170 cm/s instead of switching off at 90.
+- **Camera height** (`UCatSpringArmComponent`). A sudden height change the capsule's own motion cannot explain (a
+  kerb or a single step) is absorbed into an offset that glides back to zero. Slopes, ramps and jumps pass straight
+  through, so the camera never trails on a long climb.
+- **Camera collision.** The player always wins: while the camera is being turned (and for 0.6 s after), the boom
+  points exactly where the player aims it and is exactly as long as the room behind the cat allows, like the plain
+  engine boom. It snaps in when blocked and eases back out in about 0.1 s.
+  - The boom starts 30 cm over the capsule centre (less under a low ceiling), so a fully collapsed boom leaves the
+    camera over the cat's head, not inside it. The camera end is lowered by as much, straight down, so an unblocked
+    camera sits exactly where the plain boom puts it at any pitch.
+  - Only while the camera drives itself (no camera input for 0.6 s, and the cat moving): when something blocks the
+    boom, the view tilts up by up to 48° to pass over it (the steps behind a cat going downstairs, a low wall). What
+    will block the boom 0.3 s ahead along the floor already shortens it, at a limited rate, and the boom eases back
+    out over about 0.25 s. The moment the player turns the camera, any tilt becomes part of the player's own view
+    (no jump) and stops.
+  - Closer than 25 cm to the body (capsule, head and haunches, ears), the camera rises over the cat. It tilts down
+    onto it only while the camera drives itself. If it still ends up inside, the cat is hidden from the camera for
+    those frames (its shadow stays). The coat and eye materials are opaque, so a dithered fade would cost every
+    frame.
+
+Measured with `-CatMotionProbe` (with `-NoCatDemo`; `-CatMotionQuit` exits, `-CatMotionKinds=` filters,
+`-CatMotionFlights=N` takes every Nth flight, default 3, plus the hero flights; `-CatMotionFixesOnly` skips the
+off pass). It walks the cat up and down 19 flights, stands it on each facing up and across, and orbits the camera
+at the foot of 11 flights, on them, and at the start spot. On three open spots in the street it also orbits fast,
+like a mouse (two turns in 6 s, pitch -60 to +40, so it looks up from low too). On every orbit frame where the plain
+engine boom would be unblocked, it compares the boom's length with the plain boom's ("pump") and the camera's pitch
+with the player's ("steal"). The report goes to `Saved/MotionProbe/report.json`.
+Off → on:
+
+| Case | Off | On |
+|---|---|---|
+| Stairs up: reached the top | 11 of 19 (41.5 s stuck) | 19 of 19 (0 s stuck) |
+| Standing on stairs: tilt reversals in 3 s | 948 (jitter up to 3.7° a frame) | 0 (0.02°) |
+| Stairs down: camera vertical jerk, mean / max | 16.6 / 83 cm a frame | 0.65 / 6.7 cm |
+| Stairs down: largest one-frame camera move | 175 cm | 17 cm |
+| Stairs down: frames with the camera inside the cat | 765 | 0 |
+| Camera orbit: frames inside the cat | 1062 | 0 (0 hidden) |
+| Fast orbit on open ground: frames inside the cat | 183 | 0 |
+| Orbit, unblocked frames: boom length off the plain boom, mean | 0.9 cm | 2.7 cm (the 0.1 s ease-out) |
+| Orbit: camera pitch off the player's | ≤ 5.4° | ≤ 4.1° (one frame of a fast mouse) |
+
+The largest one-frame camera move in the orbits is 73 cm (76 off): the boom snapping in as it swings into a wall,
+which it must (never through the wall). The camera's closest approach to the body is 18 cm in the orbits and 49 cm
+going downstairs. The gameplay gates
+(perches, jump links, crawling under beds, doors, props, fight, easter egg) all pass with the fixes on.
 
 **GPU stability.** `r.Lumen.AsyncCompute=0` (`DefaultEngine.ini`, `[SystemSettings]`): Lumen on the async compute
 queue crashed the GPU on an RTX 5080. It costs about 1–1.5% of frame time. `r.RDG.AsyncCompute` keeps its engine
@@ -617,8 +678,27 @@ The gameplay verification (`/verify`) is separate and does not run during the au
     commandlet.
   - `ALawnGrassManager` tiles every surface that uses a family's surface material on a world-aligned grid, at build
     time. It places a full patch where traces at the centre and 4 corners all hit lawn, and quarter patches
-    otherwise. Tiling covers the nav bounds plus 100 m and is saved with the map: 414,475 patches in 16
+    otherwise. Tiling covers the nav bounds plus 100 m and is saved with the map: 400,062 patches in 16
     hierarchical instanced components, culled by distance (60 m) and by the view.
+  - No lawn indoors. In 13 neighbourhood houses the blend's yard lawn slabs run on under the house, 0.4–7.4 cm
+    above its floor or foundation slab: Opposite_Left2F, WestClosure N/Mid/S, RearBG West1/East2, CrossSouth
+    East1/East2, House West2X/East2X/East3X/East4X, and the garage and front parlour of N7941. So the floor there was
+    lawn (Cycles never shows those rooms), and the game grew grass on it. The exporter finds this from the geometry,
+    with no names (`lawn_interior_cuts`). A lawn face is cut where it lies 0.1–8 cm over another object's
+    up-facing, non-lawn face, and that face is a room's floor: of its centre and a 3×3 spread over it, at least 60 %
+    are under a downward-facing ceiling 2–8 m up that goes on 1.2 m out on all 4 sides, with 6 of 8 level rays 1 m
+    up meeting something within 12 m. The export copy of the lawn is split along those floors' outline and loses its
+    faces over them: 4,016 m² in 12 lawns, all listed in `Manifests/_lawn_cuts.json` with the floor and the ceiling
+    behind each cut. `--steps lawncuts` writes only that list, in about 11 minutes. Left alone, because they're
+    outdoors or z-fighting pairs, not rooms: lawns coplanar with a pad, garage aprons and stoops under the eaves,
+    side yards under the eaves, slabs that run on under yards, and garden walls. The gate `grass_not_indoors` checks
+    every placed patch against the game's collision. It finds room-like spots: a ceiling 2–8 m up that also covers
+    1.2 m out on all 4 sides, and all 8 level traces hitting within 8 m. It fails any of these where the lawn lies
+    over a floor, meaning a slab top within 15 cm under the lawn's top. The test traces through the stack, and a
+    slab's own underside has to be the next hit below its top, so a sunk trunk's underside isn't taken for a floor.
+    Now: 0 indoors. 21,688 patches are under a roof or a tree, 324 of those over a slab (side yards over foundation
+    stems). 51 patches are walled in over plain ground; checked one by one, all are under street trees, the pepper
+    tree, an eave, or in the gap between a house wall and a garden wall.
   - Cost, on the dev laptop at 1600×1200 (GPU ms, grass vs. none): Cam_01 +1.0, Cam_02 +2.7, Cam_04 +1.8. Without
     LODs it was +1.2 / +4.9 / +4.1. Grass in ray tracing and grass shadows cost no measurable time, and they give
     the blades the self-shadowing Cycles shows, so both stay on.

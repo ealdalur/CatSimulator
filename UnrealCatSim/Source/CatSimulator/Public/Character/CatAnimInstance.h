@@ -113,6 +113,9 @@ public:
 	ECatClip GetBaseClip() const { return CurrentBaseClip; }
 	bool IsLocomotionBase() const { return bLocomotionBase; }
 	bool IsActionPlaying() const { return Action.Seq && Action.Target > 0.f; }
+	/** Verification: the procedural body tilt (deg, + nose up) and drop (cm) this frame. */
+	float GetPelvisPitch() const { return PelvisPitch; }
+	float GetBodyDrop() const { return BodyDrop; }
 	ECatClip GetActionClip() const { return IsActionPlaying() ? Action.Clip : ECatClip::MAX; }
 	float GetActionTimeRemaining() const;
 
@@ -136,6 +139,10 @@ private:
 	void AdvanceLayer(FCatAnimLayer& L, float Dt) const;
 	void UpdateLocomotion(float Dt);
 	void UpdateProcedural(float Dt);
+	/** cat.MotionFixes 0: the old tilt, from traces at the animated paws (which the tilt itself moves). */
+	void UpdateProceduralLegacy(float Dt);
+	/** The paws' reference-pose positions (mesh component space): fixed ground-sample points under the body. */
+	bool EnsureRefPaws();
 
 	UPROPERTY(Transient)
 	TObjectPtr<UCatProfileDataAsset> Profile;
@@ -163,4 +170,9 @@ private:
 	float HeadPitch = 0.f;
 	float IKAlpha = 0.f;
 	float PawOffset[4] = { 0, 0, 0, 0 };
+	float TiltAlpha = 0.f;
+	float PitchVel = 0.f;
+	float DropVel = 0.f;
+	FVector RefPawCS[4];
+	TWeakObjectPtr<const USkeletalMesh> RefPawMesh;
 };

@@ -1060,6 +1060,167 @@ void ACatVerificationRunner::BuildSteps()
 		});
 	}
 
+	// ---- Gate 3: no lawn grass inside a building ------------------------------------------------
+	// Every grass patch against an interior test like the exporter's (lawn_interior_cuts), with the game's collision:
+	// under a ceiling 2-8 m up (a downward-facing hit) that goes on 1.2 m out on all 4 sides, and walled in (all 8
+	// level traces 1 m up meet something within 8 m). That alone also takes in grass under a tree, or in the slot
+	// between a house wall and a garden wall under the eaves, so what fails the gate is a room-like spot whose lawn
+	// lies over a floor: a slab top within 15 cm under the lawn's top that is not lawn itself - a yard lawn
+	// run on through a house, the case the exporter cuts. Room-like spots over plain ground are counted, not failed.
+	AddStep(TEXT("gate3_grass_not_indoors"), 30.f, []() {}, [this](float T)
+	{
+		UWorld* W = GetWorld();
+		FCollisionQueryParams Q(SCENE_QUERY_STAT(CatVerifyGrassIndoors), false);
+		for (TActorIterator<ACatCharacter> It(W); It; ++It)
+		{
+			Q.AddIgnoredActor(*It);
+		}
+		auto Ceiling = [W, &Q](const FVector& P, FHitResult& H)
+		{
+			return W->LineTraceSingleByChannel(H, P, P + FVector(0, 0, 800.f), ECC_Visibility, Q) && H.ImpactNormal.Z < -0.5f
+				&& H.ImpactPoint.Z - P.Z >= 200.f;
+		};
+		// the floor test steps down through the stack with complex collision, for the material of each face
+		FCollisionQueryParams QF(SCENE_QUERY_STAT(CatVerifyGrassFloor), true);
+		QF.bReturnFaceIndex = true;
+		QF.bReturnPhysicalMaterial = true;
+		for (TActorIterator<ACatCharacter> It(W); It; ++It)
+		{
+			QF.AddIgnoredActor(*It);
+		}
+		auto OverFloor = [W, &QF](const ALawnGrassManager* M, const FVector& P)
+		{
+			FVector From = P;
+			double Top = 0.0;
+			bool bTop = false;
+			for (int32 S = 0; S < 8; ++S)
+			{
+				FHitResult F;
+				if (!W->LineTraceSingleByChannel(F, From, P - FVector(0, 0, 40.f), ECC_Visibility, QF))
+				{
+					break;
+				}
+				if (F.ImpactNormal.Z > 0.5f)
+				{
+					const bool bLawn = M->LawnFamily(F, INDEX_NONE) != INDEX_NONE;
+					if (!bTop)
+					{
+						if (!bLawn)
+						{
+							break;
+						}
+						Top = F.ImpactPoint.Z;
+						bTop = true;
+					}
+					else if (!bLawn)
+					{
+						if (Top - F.ImpactPoint.Z > 15.0)
+						{
+							return false;
+						}
+						// complex collision is two-sided, so the underside of a trunk or a chimney sunk into the ground
+						// reads as facing up too; a floor is the top of a slab, whose own underside is the next thing below
+						auto Mat = [](const FHitResult& R)
+						{
+							int32 Section = 0;
+							return R.GetComponent() ? R.GetComponent()->GetMaterialFromCollisionFaceIndex(R.FaceIndex, Section) : nullptr;
+						};
+						FHitResult G;
+						const FVector Under = F.ImpactPoint - FVector(0, 0, 0.2f);
+						return W->LineTraceSingleByChannel(G, Under, Under - FVector(0, 0, 60.f), ECC_Visibility, QF)
+							&& G.GetComponent() == F.GetComponent() && Mat(G) == Mat(F);
+					}
+				}
+				From = F.ImpactPoint - FVector(0, 0, 0.2f);
+			}
+			return false;
+		};
+		int32 N = 0, Covered = 0, CoveredFloor = 0, Roomy = 0, Indoors = 0;
+		TMap<FString, int32> Where;
+		TMap<FString, FString> WhereAt;
+		const double T0 = FPlatformTime::Seconds();
+		for (TActorIterator<ALawnGrassManager> It(W); It; ++It)
+		{
+			Q.AddIgnoredActor(*It);
+			QF.AddIgnoredActor(*It);
+			for (const UHierarchicalInstancedStaticMeshComponent* Hc : It->PatchComponents)
+			{
+				if (!Hc)
+				{
+					continue;
+				}
+				for (int32 I = 0; I < Hc->GetInstanceCount(); ++I)
+				{
+					FTransform X;
+					Hc->GetInstanceTransform(I, X, true);
+					const FVector P = X.GetLocation() + FVector(0, 0, 9.f);
+					++N;
+					FHitResult H;
+					if (!Ceiling(P, H))
+					{
+						continue;
+					}
+					++Covered;
+					const bool bFloor = OverFloor(*It, X.GetLocation() + FVector(0, 0, 20.f));
+					CoveredFloor += bFloor ? 1 : 0;
+					int32 Around = 0;
+					for (int32 K = 0; K < 4; ++K)
+					{
+						FHitResult H2;
+						Around += Ceiling(P + FVector(K == 0 ? 120.f : K == 1 ? -120.f : 0.f, K == 2 ? 120.f : K == 3 ? -120.f : 0.f, 0.f), H2) ? 1 : 0;
+					}
+					if (Around < 4)
+					{
+						continue;
+					}
+					int32 Walls = 0;
+					for (int32 K = 0; K < 8; ++K)
+					{
+						FHitResult H3;
+						const FVector A = P + FVector(0, 0, 91.f);
+						Walls += W->LineTraceSingleByChannel(H3, A, A + FRotator(0.f, 45.f * K, 0.f).Vector() * 800.f, ECC_Visibility, Q) ? 1 : 0;
+					}
+					if (Walls < 8)
+					{
+						continue;
+					}
+					++Roomy;
+					if (!bFloor)
+					{
+						continue;
+					}
+					++Indoors;
+					// keyed by the ceiling's mesh and a 10 m cell, so each room shows up with a place to look
+					const UStaticMeshComponent* SMC = Cast<UStaticMeshComponent>(H.GetComponent());
+					const FString Key = FString::Printf(TEXT("%s@(%d,%d)"), SMC && SMC->GetStaticMesh() ? *SMC->GetStaticMesh()->GetName() : TEXT("?"),
+						(int32)FMath::FloorToInt(P.X / 1000.f), (int32)FMath::FloorToInt(P.Y / 1000.f));
+					if (!WhereAt.Contains(Key))
+					{
+						WhereAt.Add(Key, FString::Printf(TEXT("at (%.0f %.0f %.0f) ceiling %.0f cm"), P.X, P.Y, P.Z, H.ImpactPoint.Z - P.Z));
+					}
+					Where.FindOrAdd(Key)++;
+				}
+			}
+		}
+		Where.ValueSort([](int32 A, int32 B) { return A > B; });
+		FString List;
+		int32 Shown = 0;
+		for (const TPair<FString, int32>& KV : Where)
+		{
+			if (Shown < 6)
+			{
+				List += FString::Printf(TEXT(" %s x%d;"), *KV.Key, KV.Value);
+			}
+			if (Shown++ < 60)
+			{
+				UE_LOG(LogCatVerify, Display, TEXT("  grass indoors: %5d patches, ceiling %s %s"), KV.Value, *KV.Key, *WhereAt[KV.Key]);
+			}
+		}
+		Record(3, TEXT("grass_not_indoors"), N > 0 && Indoors == 0, FString::Printf(TEXT("%d of %d grass patches indoors, over a floor (%d under a roof or a tree, %d of those over a floor; %d walled in over plain ground) in %.1f s%s"),
+			Indoors, N, Covered, CoveredFloor, Roomy - Indoors, FPlatformTime::Seconds() - T0, *List));
+		return true;
+	});
+
 	// ---- Gate 3: perches ----------------------------------------------------------------------
 	AddStep(TEXT("gate3_perches"), 420.f, [this]()
 	{
